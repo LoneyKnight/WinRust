@@ -125,9 +125,9 @@ fn title(hwnd: HWND) {
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let size = img.as_ref().map_or(String::new(), |i| format!("  {}x{}", i.w, i.h));
                 let zoom = view(a, rc.right as f64, rc.bottom as f64).map_or(String::new(), |(z, _, _)| format!("  {} %", (z * 100.0).round()));
-                format!("{name}  ({}/{}){size}{zoom}  - {}", a.idx + 1, a.files.len(), winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器"))
+                format!("{name}  ({}/{}){size}{zoom}  - {}", a.idx + 1, a.files.len(), winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器", uk: "Перегляд фото"))
             }
-            _ => winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器").into(),
+            _ => winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器", uk: "Перегляд фото").into(),
         };
         if t == a.last_title {
             None
@@ -190,6 +190,11 @@ fn clip_blit(cw: i32, ch: i32, sw: i32, sh: i32, x: f64, y: f64, sx: f64, sy: f6
 
 fn wheel_zoom_factor(delta: i16) -> f64 {
     1.15_f64.powf(delta as f64 / 120.0)
+}
+
+/// The wheel stops at the fitted size (or 100 % for a small picture): below it the picture just shrank away (#1511).
+fn zoomed(z: f64, k: f64, fit: f64) -> f64 {
+    (z * k).clamp(fit.min(1.0).min(z), 32.0)
 }
 
 /// Fast nearest-neighbour sampler into `out` (top-down BGRA) used as an instant preview when the source
@@ -333,7 +338,7 @@ unsafe fn paint(hwnd: HWND) {
                 SetBkMode(mem, TRANSPARENT as _);
                 SetTextColor(mem, 0x93_8e_8e);
                 let mut r = rc;
-                let t = wide(if a.files.is_empty() { winrust_common::t!("Откройте фото этой программой или перетащите его сюда", "Open a picture with this program, or drop one here", ja: "このプログラムで画像を開くか、ここにドロップしてください", pt: "Abra uma imagem com este programa ou solte uma aqui", zh: "用它打开一张图片，或把图片拖到这里", es: "Abre una imagen con este programa o suéltala aquí", de: "Öffnen Sie ein Bild mit diesem Programm oder ziehen Sie eines hierher", fr: "Ouvrez une image avec ce programme ou déposez-la ici", tr: "Bu programla bir resim aç veya buraya sürükle", tw: "使用此程式開啟圖片，或將圖片拖曳至此") } else { &a.note });
+                let t = wide(if a.files.is_empty() { winrust_common::t!("Откройте фото этой программой или перетащите его сюда", "Open a picture with this program, or drop one here", ja: "このプログラムで画像を開くか、ここにドロップしてください", pt: "Abra uma imagem com este programa ou solte uma aqui", zh: "用它打开一张图片，或把图片拖到这里", es: "Abre una imagen con este programa o suéltala aquí", de: "Öffnen Sie ein Bild mit diesem Programm oder ziehen Sie eines hierher", fr: "Ouvrez une image avec ce programme ou déposez-la ici", tr: "Bu programla bir resim aç veya buraya sürükle", tw: "使用此程式開啟圖片，或將圖片拖曳至此", uk: "Відкрийте фото цією програмою або перетягніть його сюди") } else { &a.note });
                 DrawTextW(mem, t.as_ptr(), -1, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
         });
@@ -421,7 +426,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             a.immediate_hq = true;
                             (a.img, a.note) = (Some(Arc::new(i)), String::new())
                         }
-                        Err(e) => (a.img, a.note) = (None, winrust_common::tf!("Не удалось открыть это изображение: {}", "Cannot open this picture: {}", ja: "この画像を開けません: {}", pt: "Não foi possível abrir esta imagem: {}", zh: "无法打开这张图片：{}", es: "No se puede abrir esta imagen: {}", de: "Dieses Bild kann nicht geöffnet werden: {}", fr: "Impossible d’ouvrir cette image : {}", tr: "Bu resim açılamadı: {}", tw: "無法開啟此圖片：{}", e)),
+                        Err(e) => (a.img, a.note) = (None, winrust_common::tf!("Не удалось открыть это изображение: {}", "Cannot open this picture: {}", ja: "この画像を開けません: {}", pt: "Não foi possível abrir esta imagem: {}", zh: "无法打开这张图片：{}", es: "No se puede abrir esta imagen: {}", de: "Dieses Bild kann nicht geöffnet werden: {}", fr: "Impossible d’ouvrir cette image : {}", tr: "Bu resim açılamadı: {}", tw: "無法開啟此圖片：{}", uk: "Не вдалося відкрити це зображення: {}", e)),
                     });
                     InvalidateRect(hwnd, null(), 0);
                     title(hwnd);
@@ -474,7 +479,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 APP.with_borrow_mut(|a| {
                     a.immediate_hq = false;
                     if let (Some(i), Some((z, x, y))) = (&a.img, view(a, cw, ch)) {
-                        let z2 = (z * k).clamp(0.02, 32.0);
+                        let z2 = zoomed(z, k, (cw / i.w as f64).min(ch / i.h as f64));
                         // keep the image point under the cursor where it is
                         let (u, v) = ((p.x as f64 - x) / z, (p.y as f64 - y) / z);
                         a.off = (p.x as f64 - u * z2 - (cw - i.w as f64 * z2) / 2.0, p.y as f64 - v * z2 - (ch - i.h as f64 * z2) / 2.0);
@@ -580,7 +585,7 @@ fn main() {
         let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: null_mut(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);
         let p = winrust_common::place::centered(1280, 800);
-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器")).as_ptr(), WS_OVERLAPPEDWINDOW, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器", uk: "Перегляд фото")).as_ptr(), WS_OVERLAPPEDWINDOW, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
         if hwnd.is_null() { return; }
         winrust_common::icons::apply(hwnd, 1);
         frame::apply(hwnd);
@@ -589,7 +594,7 @@ fn main() {
             open(hwnd, Path::new(&p));
         }
         let mut m: MSG = std::mem::zeroed();
-        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+        while winrust_common::msg::next(&mut m) {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
@@ -798,6 +803,13 @@ mod tests {
             DeleteObject(bmp as _);
             DeleteDC(mem);
         }
+    }
+
+    #[test]
+    fn wheel_zoom_stops_at_the_fitted_size() {
+        assert_eq!(super::zoomed(0.5, 0.5, 0.4), 0.4);
+        assert_eq!(super::zoomed(1.0, 0.5, 3.0), 1.0);
+        assert_eq!(super::zoomed(8.0, 10.0, 0.4), 32.0);
     }
 
     #[test]

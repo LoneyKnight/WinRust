@@ -7,6 +7,7 @@
 <p align="center">
   <a href="https://github.com/HuhDept/WinRust/releases/latest"><img src="https://img.shields.io/github/v/release/HuhDept/WinRust?style=for-the-badge&logo=github&label=release&color=B7410E" alt="Latest release"></a>
   <a href="https://github.com/HuhDept/WinRust/releases"><img src="https://img.shields.io/github/downloads/HuhDept/WinRust/total?style=for-the-badge&label=downloads&color=0078D4" alt="Downloads"></a>
+  <a href="https://trendshift.io/repositories/364300?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-364300"><picture><source media="(prefers-color-scheme: dark)" srcset="https://trendshift.io/api/badge/trendshift/repositories/364300/daily?language=Rust&amp;theme=dark"><img src="https://trendshift.io/api/badge/trendshift/repositories/364300/daily?language=Rust" alt="WinRust | Trendshift" width="127" height="28"></picture></a>
   <a href="https://github.com/HuhDept/WinRust/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/HuhDept/WinRust/build.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=build" alt="Build"></a>
   <a href="https://discord.gg/5H4r7kBsxP"><img src="https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
@@ -24,10 +25,11 @@
   <a href="#composants-installés">Composants</a> ·
   <a href="#banc-dessai">Banc d’essai</a> ·
   <a href="#communauté">Communauté</a> ·
-  <a href="https://discord.gg/5H4r7kBsxP">Discord</a>
+  <a href="https://discord.gg/5H4r7kBsxP">Discord</a> ·
+  <a href="CODE_SIGNING.md">Code signing policy</a>
 </p>
 
-<p align="center"><a href="README.md">English</a> · <a href="README.ru.md">Русский</a> · <a href="README.ja.md">日本語</a> · <a href="README.pt-BR.md">Português (Brasil)</a> · <a href="README.zh.md">简体中文</a> · <a href="README.ko.md">한국어</a> · <b>Français</b></p>
+<p align="center"><a href="README.md">English</a> · <a href="README.ru.md">Русский</a> · <a href="README.uk.md">Українська</a> · <a href="README.ja.md">日本語</a> · <a href="README.pt-BR.md">Português (Brasil)</a> · <a href="README.zh.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文（台灣）</a> · <a href="README.ko.md">한국어</a> · <b>Français</b></p>
 
 <p align="center"><img src="docs/screenshots/taskbar.webp" alt="Bureau WinRust dans le style Normal : barre sombre en haut avec icônes d’applications, widgets CPU et mémoire, et fond Windows 11 épuré" width="100%"></p>
 
@@ -57,7 +59,7 @@
 
 ## Pourquoi WinRust
 
-<p align="center"><b>185×</b> recherche plus rapide · <b>46 Mo</b> de shell · <b>9</b> styles · <b>12</b> langues</p>
+<p align="center"><b>185×</b> recherche plus rapide · <b>46 Mo</b> de shell · <b>9</b> styles · <b>13</b> langues</p>
 
 <table>
 <tr>
@@ -67,7 +69,7 @@
 </tr>
 <tr>
 <td width="33%" valign="top"><b>Réversible</b><br>Chaque valeur est sauvegardée avant modification et restaurée à la désinstallation. Un bouton suffit à tout supprimer.</td>
-<td width="33%" valign="top"><b>À votre goût</b><br>Neuf styles et des apparences enregistrées, dont le dock Liquid Glass Oxid (BETA), n’importe quelle couleur, la barre sur n’importe quel bord, 12 langues.</td>
+<td width="33%" valign="top"><b>À votre goût</b><br>Neuf styles et des apparences enregistrées, dont le dock Liquid Glass Oxid (BETA), n’importe quelle couleur, la barre sur n’importe quel bord, 13 langues.</td>
 <td width="33%" valign="top"><b>Ensemble</b><br>Aide, idées et configurations en anglais et en russe sur <a href="https://discord.gg/5H4r7kBsxP">Discord</a>.</td>
 </tr>
 </table>
@@ -105,7 +107,7 @@ Si l’UAC demande le mot de passe **d’un autre administrateur**, les paramèt
 
 **Mise à jour manuelle :** téléchargez le nouveau `WinRust.exe` depuis la page des versions, exécutez-le en tant qu’administrateur et cliquez sur **Update…** sur la première page : tous les composants installés sont cochés, décochez ceux qui doivent rester tels quels puis cliquez sur **Update**. Vos paramètres et les valeurs Windows d’origine sauvegardées sont conservés.
 
-L’installateur est en anglais. Le menu déroulant de langue se trouve dans son coin : English, Русский, 日本語, Português (Brasil), 简体中文, Čeština, Español, Deutsch, Français, Türkçe, 繁體中文, 한국어 (un texte non traduit s’affiche en anglais). La même liste se trouve derrière l’engrenage de la barre (**Bar settings → Language**) et sur la page Personnalisation de rust-settings (**Interface language**). Le choix est enregistré dans `%ProgramData%\WinRust\lang.txt` (`en`, `ru`, `ja`, `pt`, `zh`, `cs`, `es`, `de`, `fr`, `tr`, `zh-TW`, `ko`) ; tous les programmes WinRust en cours adoptent la langue en moins d’une seconde, sans redémarrage. Les fenêtres qui construisent certains textes à leur ouverture (menus ou en-têtes de colonnes, par exemple) les affichent dans la nouvelle langue la prochaine fois qu’elles sont ouvertes.
+L’installateur est en anglais. Le menu déroulant de langue se trouve dans son coin : English, Русский, 日本語, Português (Brasil), 简体中文, Čeština, Español, Deutsch, Français, Türkçe, 繁體中文（台灣）, 한국어, Українська (un texte non traduit s’affiche en anglais). La même liste se trouve derrière l’engrenage de la barre (**Bar settings → Language**) et sur la page Personnalisation de rust-settings (**Interface language**). Le choix est enregistré dans `%ProgramData%\WinRust\lang.txt` (`en`, `ru`, `ja`, `pt`, `zh`, `cs`, `es`, `de`, `fr`, `tr`, `zh-TW`, `ko`, `uk`) ; tous les programmes WinRust en cours adoptent la langue en moins d’une seconde, sans redémarrage. Les fenêtres qui construisent certains textes à leur ouverture (menus ou en-têtes de colonnes, par exemple) les affichent dans la nouvelle langue la prochaine fois qu’elles sont ouvertes.
 
 </details>
 
@@ -322,7 +324,7 @@ src/            l’installateur (plugin-launcher.exe)
   main.rs         table des modules PLUGINS : nom, textes, fonctions install/uninstall, icône
   install/        modifications propres à chaque module et annulation (un fichier par module)
   cli.rs, ui.rs   ligne de commande et fenêtre ; les deux appellent les mêmes fonctions d’installation
-common/         winrust-common : changement de langue (t!/tf! : 12 langues), styles et palettes UI, analyseur de sortie reg.exe, lecteur MFT NTFS
+common/         winrust-common : changement de langue (t!/tf! : 13 langues), styles et palettes UI, analyseur de sortie reg.exe, lecteur MFT NTFS
 plugins/        sources de chaque module, chacun dans son propre crate
 ReShell/        reshell (raccourcis du bureau, filet de sécurité de topbar), livré avec topbar
 payload.txt     exécutables intégrés à l’installateur et emplacement de sortie de compilation
@@ -333,7 +335,7 @@ Tout est dans un espace de travail Cargo (un `Cargo.lock`, tous les exécutables
 
 ### Ajouter une langue
 
-`t!("русский", "english", ja: "日本語", pt: "português", zh: "中文", ko: "한국어")` et `tf!(…)` renvoient chaque texte dans la langue active. Le russe et l’anglais sont obligatoires ; les autres sont facultatives (`ja:`, `pt:`, `zh:`, `cs:`, `es:`, `de:`, `fr:`, `tr:`, `tw:`, `ko:`) et, à défaut, l’anglais s’affiche. Les langues sont définies par l’énumération `Lang` dans `common/src/lib.rs`.
+`t!("русский", "english", ja: "日本語", pt: "português", zh: "中文", ko: "한국어", uk: "українська")` et `tf!(…)` renvoient chaque texte dans la langue active. Le russe et l’anglais sont obligatoires ; les autres sont facultatives (`ja:`, `pt:`, `zh:`, `cs:`, `es:`, `de:`, `fr:`, `tr:`, `tw:`, `ko:`, `uk:`) et, à défaut, l’anglais s’affiche. Les langues sont définies par l’énumération `Lang` dans `common/src/lib.rs`.
 
 ### Compilation
 

@@ -92,12 +92,12 @@ fn main() {
             ..zeroed()
         };
         RegisterClassW(&wc);
-        let title = wide(t!("Горячие клавиши WinRust", "WinRust Shortcuts", ja: "WinRust ショートカット", pt: "Atalhos da WinRust", zh: "WinRust 快捷键设置", tw: "WinRust 快速鍵"));
+        let title = wide(t!("Горячие клавиши WinRust", "WinRust Shortcuts", ja: "WinRust ショートカット", pt: "Atalhos da WinRust", zh: "WinRust 快捷键设置", tw: "WinRust 快速鍵", uk: "Гарячі клавіші WinRust"));
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN | WS_VSCROLL,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             960 * dpi / 96,
@@ -120,7 +120,7 @@ fn main() {
             frame(hwnd);
         }
         let mut m: MSG = zeroed();
-        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+        while winrust_common::msg::next(&mut m) {
             let translate = match m.message {
                 WM_KEYDOWN => APP.with_borrow(|a| state::should_translate_key(a, false)),
                 WM_SYSKEYDOWN => APP.with_borrow(|a| state::should_translate_key(a, true)),

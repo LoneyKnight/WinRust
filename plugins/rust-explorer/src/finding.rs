@@ -26,8 +26,10 @@ pub(super) fn unc_root_server(p: &Path) -> Option<String> {
     Some(server.to_string())
 }
 
-/// Shares of `server` as rows of `\\server` (hidden and admin shares left out). None = the server did not answer.
-pub(super) fn shares_of(server: &str) -> Option<Vec<String>> {
+fn net_error(code: u32) -> std::io::Error { std::io::Error::from_raw_os_error(code as i32) }
+
+/// Shares of `server` as rows of `\\server` (hidden and admin shares left out).
+pub(super) fn shares_of(server: &str) -> std::io::Result<Vec<String>> {
     use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
     use windows_sys::Win32::NetworkManagement::NetManagement::{MAX_PREFERRED_LENGTH, NetApiBufferFree};
     use windows_sys::Win32::Storage::FileSystem::{NetShareEnum, SHARE_INFO_1, STYPE_DISKTREE, STYPE_MASK, STYPE_SPECIAL};
@@ -51,10 +53,10 @@ pub(super) fn shares_of(server: &str) -> Option<Vec<String>> {
             unsafe { NetApiBufferFree(buf as _); }
         }
         if rc == 0 { break; }
-        if rc != ERROR_MORE_DATA { return None; }
+        if rc != ERROR_MORE_DATA { return Err(net_error(rc)); }
     }
     out.sort_by_key(|a| a.to_lowercase());
-    Some(out)
+    Ok(out)
 }
 
 /// Last share list seen for a server: `\\server` is listed again on reload and when going up from a share root.
@@ -71,24 +73,24 @@ pub(super) fn shares_of_cached(server: &str) -> Option<Vec<String>> {
             if s.eq_ignore_ascii_case(server) { return Some(v.clone()); }
         }
     }
-    let v = shares_of(server)?;
+    let v = shares_of(server).ok()?;
     if let Ok(mut g) = SHARES.lock() { *g = Some((server.to_string(), v.clone())); }
     Some(v)
 }
 
 /// Connects to `\\server` (IPC$, which asks for a login when the server wants one) and lists its shares.
 /// Blocks while the server answers and the login box is open: call it on a thread of its own.
-pub(super) fn net_list_shares(h: HWND, server: &str) -> Option<Vec<String>> {
+pub(super) fn net_list_shares(h: HWND, server: &str) -> std::io::Result<()> {
     use windows_sys::Win32::NetworkManagement::WNet::{CONNECT_INTERACTIVE, CONNECT_TEMPORARY, NETRESOURCEW, RESOURCETYPE_ANY, WNetAddConnection3W};
     let mut name = w(&format!(r"\\{server}\IPC$"));
     let mut rn: NETRESOURCEW = unsafe { std::mem::zeroed() };
     rn.dwType = RESOURCETYPE_ANY;
     rn.lpRemoteName = name.as_mut_ptr();
     let rc = unsafe { WNetAddConnection3W(h as _, &rn, ptr::null(), ptr::null(), CONNECT_INTERACTIVE | CONNECT_TEMPORARY) };
-    if rc != 0 && rc != 1219 { return None; } // 1219 ERROR_SESSION_CREDENTIAL_CONFLICT: an older login may still work
+    if rc != 0 && rc != ERROR_SESSION_CREDENTIAL_CONFLICT { return Err(net_error(rc)); } // an older login may still work
     let v = shares_of(server)?;
-    if let Ok(mut g) = SHARES.lock() { *g = Some((server.to_string(), v.clone())); }
-    Some(v)
+    if let Ok(mut g) = SHARES.lock() { *g = Some((server.to_string(), v)); }
+    Ok(())
 }
 
 /// `\\server\share` of a UNC path (no `\\?\` or `\\.\` forms): the part Windows connects to.
@@ -108,17 +110,26 @@ pub(super) fn unc_share(p: &Path) -> Option<PathBuf> {
 }
 
 /// Opens the share of `unc` (`\\server\share`), asking for a login when needed. Blocks while the server answers and
-/// the login box is open: call it on a thread of its own. True when `unc` is a folder afterwards.
-pub(super) fn net_connect(h: HWND, unc: &Path) -> bool {
+/// the login box is open: call it on a thread of its own.
+pub(super) fn net_connect(h: HWND, unc: &Path, share: &Path) -> std::io::Result<()> {
     use windows_sys::Win32::NetworkManagement::WNet::{CONNECT_INTERACTIVE, CONNECT_TEMPORARY, NETRESOURCEW, RESOURCETYPE_DISK, WNetAddConnection3W};
-    let Some(share) = unc_share(unc) else { return false };
     let mut name = w(&share.to_string_lossy());
     let mut rn: NETRESOURCEW = unsafe { std::mem::zeroed() };
     rn.dwType = RESOURCETYPE_DISK;
     rn.lpRemoteName = name.as_mut_ptr();
     // deviceless connection (no drive letter): the folder opens by its UNC path
-    unsafe { WNetAddConnection3W(h as _, &rn, ptr::null(), ptr::null(), CONNECT_INTERACTIVE | CONNECT_TEMPORARY); }
-    unc.is_dir()
+    let rc = unsafe { WNetAddConnection3W(h as _, &rn, ptr::null(), ptr::null(), CONNECT_INTERACTIVE | CONNECT_TEMPORARY) };
+    connected_folder(unc, rc)
+}
+
+fn connected_folder(path: &Path, rc: u32) -> std::io::Result<()> {
+    if rc == ERROR_CANCELLED { return Err(net_error(rc)); }
+    match path.metadata() {
+        Ok(m) if m.is_dir() => Ok(()), // an existing session may still give access
+        _ if rc != 0 => Err(net_error(rc)),
+        Ok(_) => Err(net_error(ERROR_DIRECTORY)),
+        Err(e) => Err(e),
+    }
 }
 
 /// The system "Map network drive" dialog, owned by `h`. Blocks until it is closed: call it on a thread of its own.
@@ -207,27 +218,27 @@ pub(crate) fn search_hint(scope: SearchScope, dir: &Path) -> String {
         SearchScope::Folder => {
             let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             if name.is_empty() {
-                t!("Поиск в этой папке", "Search in this folder", ja: "このフォルダー内を検索", pt: "Pesquisar nesta pasta", zh: "在此文件夹中搜索", es: "Buscar en esta carpeta", de: "In diesem Ordner suchen", fr: "Rechercher dans ce dossier", tr: "Bu klasörde ara", tw: "在此資料夾中搜尋", ko: "이 폴더에서 검색").into()
+                t!("Поиск в этой папке", "Search in this folder", ja: "このフォルダー内を検索", pt: "Pesquisar nesta pasta", zh: "在此文件夹中搜索", es: "Buscar en esta carpeta", de: "In diesem Ordner suchen", fr: "Rechercher dans ce dossier", tr: "Bu klasörde ara", tw: "在此資料夾中搜尋", ko: "이 폴더에서 검색", uk: "Пошук у цій теці").into()
             } else {
-                tf!("Поиск в «{}»", "Search in {}", ja: "{} 内を検索", pt: "Pesquisar em {}", zh: "在 {} 中搜索", es: "Buscar en {}", de: "In {} suchen", fr: "Rechercher dans {}", tr: "{} içinde ara", tw: "在 {} 中搜尋", ko: "{}에서 검색", name)
+                tf!("Поиск в «{}»", "Search in {}", ja: "{} 内を検索", pt: "Pesquisar em {}", zh: "在 {} 中搜索", es: "Buscar en {}", de: "In {} suchen", fr: "Rechercher dans {}", tr: "{} içinde ara", tw: "在 {} 中搜尋", ko: "{}에서 검색", uk: "Пошук у «{}»", name)
             }
         }
         SearchScope::Drive => match drive_of(dir) {
-            Some(d) => tf!("Поиск на диске {}:", "Search on {}:", ja: "{}: を検索", pt: "Pesquisar em {}:", zh: "在 {}: 中搜索", es: "Buscar en {}:", de: "Auf {}: suchen", fr: "Rechercher sur {} :", tr: "{}: üzerinde ara", tw: "在 {}: 中搜尋", ko: "{}:에서 검색", d),
-            None => t!("Поиск на этом диске", "Search on this drive", ja: "このドライブを検索", pt: "Pesquisar nesta unidade", zh: "在此驱动器中搜索", es: "Buscar en esta unidad", de: "Auf diesem Laufwerk suchen", fr: "Rechercher sur ce lecteur", tr: "Bu sürücüde ara", tw: "在此磁碟機中搜尋", ko: "이 드라이브에서 검색").into(),
+            Some(d) => tf!("Поиск на диске {}:", "Search on {}:", ja: "{}: を検索", pt: "Pesquisar em {}:", zh: "在 {}: 中搜索", es: "Buscar en {}:", de: "Auf {}: suchen", fr: "Rechercher sur {} :", tr: "{}: üzerinde ara", tw: "在 {}: 中搜尋", ko: "{}:에서 검색", uk: "Пошук на диску {}:", d),
+            None => t!("Поиск на этом диске", "Search on this drive", ja: "このドライブを検索", pt: "Pesquisar nesta unidade", zh: "在此驱动器中搜索", es: "Buscar en esta unidad", de: "Auf diesem Laufwerk suchen", fr: "Rechercher sur ce lecteur", tr: "Bu sürücüde ara", tw: "在此磁碟機中搜尋", ko: "이 드라이브에서 검색", uk: "Пошук на цьому диску").into(),
         },
-        SearchScope::All => t!("Поиск файлов на всех дисках", "Search files on every drive", ja: "すべてのドライブのファイルを検索", pt: "Pesquisar arquivos em todas as unidades", zh: "在所有驱动器中搜索文件", es: "Buscar archivos en todas las unidades", de: "Dateien auf allen Laufwerken suchen", fr: "Rechercher des fichiers sur tous les lecteurs", tr: "Tüm sürücülerde dosya ara", tw: "在所有磁碟機中搜尋檔案", ko: "모든 드라이브에서 파일 검색").into(),
+        SearchScope::All => t!("Поиск файлов на всех дисках", "Search files on every drive", ja: "すべてのドライブのファイルを検索", pt: "Pesquisar arquivos em todas as unidades", zh: "在所有驱动器中搜索文件", es: "Buscar archivos en todas las unidades", de: "Dateien auf allen Laufwerken suchen", fr: "Rechercher des fichiers sur tous les lecteurs", tr: "Tüm sürücülerde dosya ara", tw: "在所有磁碟機中搜尋檔案", ko: "모든 드라이브에서 파일 검색", uk: "Пошук файлів на всіх дисках").into(),
     }
 }
 
 pub(crate) fn scope_chip_label(scope: SearchScope, dir: &Path) -> String {
     match effective_scope(scope, dir) {
-        SearchScope::Folder => t!("Эта папка", "This folder", ja: "このフォルダー", pt: "Esta pasta", zh: "当前文件夹", es: "Esta carpeta", de: "Dieser Ordner", fr: "Ce dossier", tr: "Bu klasör", tw: "目前資料夾", ko: "이 폴더").into(),
+        SearchScope::Folder => t!("Эта папка", "This folder", ja: "このフォルダー", pt: "Esta pasta", zh: "当前文件夹", es: "Esta carpeta", de: "Dieser Ordner", fr: "Ce dossier", tr: "Bu klasör", tw: "目前資料夾", ko: "이 폴더", uk: "Ця тека").into(),
         SearchScope::Drive => match drive_of(dir) {
-            Some(d) => tf!("Диск {}:", "{}: drive", ja: "{}: ドライブ", pt: "Unidade {}:", zh: "{}: 驱动器", es: "Unidad {}:", de: "Laufwerk {}:", fr: "Lecteur {} :", tr: "{}: sürücüsü", tw: "{}: 磁碟機", ko: "{}: 드라이브", d),
-            None => t!("Этот диск", "This drive", ja: "このドライブ", pt: "Esta unidade", zh: "当前驱动器", es: "Esta unidad", de: "Dieses Laufwerk", fr: "Ce lecteur", tr: "Bu sürücü", tw: "目前磁碟機", ko: "이 드라이브").into(),
+            Some(d) => tf!("Диск {}:", "{}: drive", ja: "{}: ドライブ", pt: "Unidade {}:", zh: "{}: 驱动器", es: "Unidad {}:", de: "Laufwerk {}:", fr: "Lecteur {} :", tr: "{}: sürücüsü", tw: "{}: 磁碟機", ko: "{}: 드라이브", uk: "Диск {}:", d),
+            None => t!("Этот диск", "This drive", ja: "このドライブ", pt: "Esta unidade", zh: "当前驱动器", es: "Esta unidad", de: "Dieses Laufwerk", fr: "Ce lecteur", tr: "Bu sürücü", tw: "目前磁碟機", ko: "이 드라이브", uk: "Цей диск").into(),
         },
-        SearchScope::All => t!("Все диски", "All drives", ja: "全ドライブ", pt: "Todas as unidades", zh: "所有驱动器", es: "Todas las unidades", de: "Alle Laufwerke", fr: "Tous les lecteurs", tr: "Tüm sürücüler", tw: "所有磁碟機", ko: "모든 드라이브").into(),
+        SearchScope::All => t!("Все диски", "All drives", ja: "全ドライブ", pt: "Todas as unidades", zh: "所有驱动器", es: "Todas las unidades", de: "Alle Laufwerke", fr: "Tous les lecteurs", tr: "Tüm sürücüler", tw: "所有磁碟機", ko: "모든 드라이브", uk: "Усі диски").into(),
     }
 }
 
@@ -295,14 +306,14 @@ pub(crate) fn find_pattern_wide(dir: &Path) -> Vec<u16> {
 fn search_title(q: &str, n: usize, where_: &str, more: &str, live: bool) -> String {
     if live {
         if n == 0 {
-            tf!("поиск: {} - выполняется…{}", "search: {} - searching…{}", ja: "検索: {} - 検索中…{}", pt: "pesquisa: {} - procurando…{}", zh: "搜索：{} - 正在搜索…{}", es: "búsqueda: {} - buscando…{}", de: "Suche: {} - wird gesucht…{}", fr: "recherche : {} — recherche en cours…{}", tr: "arama: {} - aranıyor…{}", tw: "搜尋：{} - 搜尋中…{}", ko: "검색: {} - 검색 중…{}", q, where_)
+            tf!("поиск: {} - выполняется…{}", "search: {} - searching…{}", ja: "検索: {} - 検索中…{}", pt: "pesquisa: {} - procurando…{}", zh: "搜索：{} - 正在搜索…{}", es: "búsqueda: {} - buscando…{}", de: "Suche: {} - wird gesucht…{}", fr: "recherche : {} — recherche en cours…{}", tr: "arama: {} - aranıyor…{}", tw: "搜尋：{} - 搜尋中…{}", ko: "검색: {} - 검색 중…{}", uk: "пошук: {} - триває…{}", q, where_)
         } else {
-            tf!("поиск: {} - выполняется… ({}){}", "search: {} - searching… ({} hits){}", ja: "検索: {} - 検索中… ({} 件){}", pt: "pesquisa: {} - procurando… ({} resultados){}", zh: "搜索：{} - 正在搜索… ({} 个结果){}", es: "búsqueda: {} - buscando… ({} resultados){}", de: "Suche: {} - wird gesucht… ({} Treffer){}", fr: "recherche : {} — recherche en cours… ({} résultats){}", tr: "arama: {} - aranıyor… ({} sonuç){}", tw: "搜尋：{} - 搜尋中… ({} 個結果){}", ko: "검색: {} - 검색 중… ({}개){}", q, n, where_)
+            tf!("поиск: {} - выполняется… ({}){}", "search: {} - searching… ({} hits){}", ja: "検索: {} - 検索中… ({} 件){}", pt: "pesquisa: {} - procurando… ({} resultados){}", zh: "搜索：{} - 正在搜索… ({} 个结果){}", es: "búsqueda: {} - buscando… ({} resultados){}", de: "Suche: {} - wird gesucht… ({} Treffer){}", fr: "recherche : {} — recherche en cours… ({} résultats){}", tr: "arama: {} - aranıyor… ({} sonuç){}", tw: "搜尋：{} - 搜尋中… ({} 個結果){}", ko: "검색: {} - 검색 중… ({}개){}", uk: "пошук: {} - триває… ({} збігів){}", q, n, where_)
         }
     } else if n == 0 {
-        tf!("поиск: {} - ничего не найдено{}{}", "search: {} - nothing{}{}", ja: "検索: {} - 見つかりません{}{}", pt: "pesquisa: {} - nada encontrado{}{}", zh: "搜索：{} - 无结果{}{}", es: "búsqueda: {} - nada{}{}", de: "Suche: {} - nichts gefunden{}{}", fr: "recherche : {} — aucun résultat{}{}", tr: "arama: {} - sonuç yok{}{}", tw: "搜尋：{} - 找不到結果{}{}", q, where_, more)
+        tf!("поиск: {} - ничего не найдено{}{}", "search: {} - nothing{}{}", ja: "検索: {} - 見つかりません{}{}", pt: "pesquisa: {} - nada encontrado{}{}", zh: "搜索：{} - 无结果{}{}", es: "búsqueda: {} - nada{}{}", de: "Suche: {} - nichts gefunden{}{}", fr: "recherche : {} — aucun résultat{}{}", tr: "arama: {} - sonuç yok{}{}", tw: "搜尋：{} - 找不到結果{}{}", uk: "пошук: {} - нічого не знайдено{}{}", q, where_, more)
     } else {
-        tf!("поиск: {} - совпадений: {}{}{}", "search: {} - {} hits{}{}", ja: "検索: {} - {} 件{}{}", pt: "pesquisa: {} - {} resultados{}{}", zh: "搜索：{} - {} 个结果{}{}", es: "búsqueda: {} - {} resultados{}{}", de: "Suche: {} - {} Treffer{}{}", fr: "recherche : {} — {} résultats{}{}", tr: "arama: {} - {} sonuç{}{}", tw: "搜尋：{} - {} 個結果{}{}", q, n, where_, more)
+        tf!("поиск: {} - совпадений: {}{}{}", "search: {} - {} hits{}{}", ja: "検索: {} - {} 件{}{}", pt: "pesquisa: {} - {} resultados{}{}", zh: "搜索：{} - {} 个结果{}{}", es: "búsqueda: {} - {} resultados{}{}", de: "Suche: {} - {} Treffer{}{}", fr: "recherche : {} — {} résultats{}{}", tr: "arama: {} - {} sonuç{}{}", tw: "搜尋：{} - {} 個結果{}{}", uk: "пошук: {} - збігів: {}{}{}", q, n, where_, more)
     }
 }
 
@@ -401,14 +412,15 @@ pub(super) fn on_search_step(h: HWND, step: SearchStep) {
 /// or folder discards old results through the same listing generation.
 /// Never call with ST borrowed.
 pub(super) fn search(h: HWND, q: &str) {
+    wm::NETWORK_NAV.bump();
     let dir = cur_dir();
     let scope = effective_scope(ui::search_scope(), &dir);
-    let folder_where = || t!(" в этой папке", " in this folder", ja: "（このフォルダー内）", pt: " nesta pasta", zh: "（仅此文件夹）", es: " en esta carpeta", de: " in diesem Ordner", fr: " dans ce dossier", tr: "  bu klasörde", tw: "（僅此資料夾）", ko: " (이 폴더)").to_string();
+    let folder_where = || t!(" в этой папке", " in this folder", ja: "（このフォルダー内）", pt: " nesta pasta", zh: "（仅此文件夹）", es: " en esta carpeta", de: " in diesem Ordner", fr: " dans ce dossier", tr: "  bu klasörde", tw: "（僅此資料夾）", ko: " (이 폴더)", uk: " у цій теці").to_string();
     match scope {
         SearchScope::All => start_search(h, dir, q.to_string(), String::new(), winrust_common::search::drive_letters()),
         SearchScope::Drive => match drive_of(&dir) {
             Some(d) => {
-                let where_ = tf!(" на диске {}:", " on {}:", ja: "（{}: 内）", pt: " em {}:", zh: "（{}: 中）", es: " en {}:", de: " auf {}:", fr: " sur {} :", tr: " ({}:)", tw: "（{}: 中）", ko: " ({}:)", d);
+                let where_ = tf!(" на диске {}:", " on {}:", ja: "（{}: 内）", pt: " em {}:", zh: "（{}: 中）", es: " en {}:", de: " auf {}:", fr: " sur {} :", tr: " ({}:)", tw: "（{}: 中）", ko: " ({}:)", uk: " на диску {}:", d);
                 start_search(h, PathBuf::from(format!("{d}:\\")), q.to_string(), where_, vec![d]);
             }
             None => start_search(h, dir, q.to_string(), folder_where(), vec![]),
@@ -419,12 +431,12 @@ pub(super) fn search(h: HWND, q: &str) {
 
 fn local_search_note(q: &str, cut: bool, flipped: bool) -> String {
     let mut more = if flipped {
-        tf!(" для «{}»", " for \u{201C}{}\u{201D}", ja: "「{}」として", pt: " para \u{201C}{}\u{201D}", zh: "（按「{}」）", es: " para «{}»", de: " für „{}“", fr: " pour « {} »", tr: "  “{}” için", tw: "（依「{}」）", flip_layout(q))
+        tf!(" для «{}»", " for \u{201C}{}\u{201D}", ja: "「{}」として", pt: " para \u{201C}{}\u{201D}", zh: "（按「{}」）", es: " para «{}»", de: " für „{}“", fr: " pour « {} »", tr: "  “{}” için", tw: "（依「{}」）", uk: " для «{}»", flip_layout(q))
     } else {
         String::new()
     };
     if cut {
-        more += t!(", остановлено: уточните запрос", ", stopped early: narrow the search", ja: "、中断: 検索範囲を狭めてください", pt: ", interrompido: refine a pesquisa", zh: "，已提前停止：请缩小搜索范围", es: ", se detuvo antes: afina la búsqueda", de: ", vorzeitig beendet: Suche eingrenzen", fr: ", arrêtée prématurément : affinez la recherche", tr: " , erken durduruldu: aramayı daralt", tw: "，已提前停止：請縮小搜尋範圍");
+        more += t!(", остановлено: уточните запрос", ", stopped early: narrow the search", ja: "、中断: 検索範囲を狭めてください", pt: ", interrompido: refine a pesquisa", zh: "，已提前停止：请缩小搜索范围", es: ", se detuvo antes: afina la búsqueda", de: ", vorzeitig beendet: Suche eingrenzen", fr: ", arrêtée prématurément : affinez la recherche", tr: " , erken durduruldu: aramayı daralt", tw: "，已提前停止：請縮小搜尋範圍", uk: ", зупинено: уточніть запит");
     }
     more
 }
@@ -1018,8 +1030,18 @@ mod folder_size_guard_tests {
 
 #[cfg(test)]
 mod unc_tests {
-    use super::{unc_root_server, unc_server, unc_share};
+    use super::{connected_folder, unc_root_server, unc_server, unc_share, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_DIRECTORY, ERROR_SESSION_CREDENTIAL_CONFLICT};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn network_folder_preserves_the_connection_or_filesystem_error() {
+        let file = std::env::current_exe().unwrap();
+        let check = |path: &Path, status| connected_folder(path, status).err().and_then(|e| e.raw_os_error()).map(|c| c as u32);
+        assert_eq!(check(file.parent().unwrap(), ERROR_SESSION_CREDENTIAL_CONFLICT), None);
+        assert_eq!(check(file.parent().unwrap(), ERROR_CANCELLED), Some(ERROR_CANCELLED));
+        assert_eq!(check(&file, ERROR_ACCESS_DENIED), Some(ERROR_ACCESS_DENIED));
+        assert_eq!(check(&file, 0), Some(ERROR_DIRECTORY));
+    }
 
     #[test]
     fn the_share_to_connect_to_is_the_server_and_share_of_a_unc_path() {
