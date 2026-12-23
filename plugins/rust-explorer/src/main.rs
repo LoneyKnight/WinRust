@@ -37,6 +37,8 @@ mod preview; // the picture next to the pointer over pictures and videos
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
 mod pins;
+mod favorites; // commands for named groups of folder shortcuts in the navigation pane
+mod group_input; // native name / alias prompt
 mod explorer_pins; // Windows Explorer's pinned Quick access folders, imported on first run (#1109)
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
 mod desk_icons; // high-DPI shell icons (SHIL_EXTRALARGE / SHIL_JUMBO) and drag ghost bitmaps
@@ -56,6 +58,7 @@ mod appchooser; // the "Choose an app" window of "Open with…": every app that 
 mod drop_effect;
 mod startup;
 mod navigate;
+mod svn; // TortoiseSVN status badges for paths on screen
 mod rowicons; // the icons of the file list, read in the background
 mod details; // the details pane on the right of the list (icon, name, type / size / location / date, Properties)
 mod finding;
@@ -185,6 +188,9 @@ static THUMBS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 const MENU_ZIP: u32 = 0x9001;
 const MENU_EXTRACT: u32 = 0x9002;
 const MENU_PIN: u32 = 0x9003;
+const MENU_GROUP: u32 = 0x901C;
+const MENU_REFRESH: u32 = 0x901D;
+const MENU_PASTE: u32 = 0x901E;
 const MENU_RENAME: u32 = 0x9004;
 const MENU_CMD: u32 = 0x9005;
 const MENU_TERM: u32 = 0x9006;
@@ -470,8 +476,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 if menu::themed_shell_active() { menu::init_shell_popup(wp as HMENU); }
                 result.unwrap_or_else(|| DefWindowProcW(h, m, wp, lp))
             }
-            WM_MENUCHAR if menu::themed_shell_active() => sh::menu_msg(m, wp, lp).filter(|&r| r != 0)
-                .or_else(|| menu::menu_char(lp as HMENU, wp as u16))
+            WM_MENUCHAR => sh::menu_msg(m, wp, lp).filter(|&r| r != 0)
+                .or_else(|| menu::themed_shell_active().then(|| menu::menu_char(lp as HMENU, wp as u16)).flatten())
                 .unwrap_or_else(|| DefWindowProcW(h, m, wp, lp)),
             WM_DRAWITEM | WM_MEASUREITEM => sh::menu_msg(m, wp, lp)
                 .unwrap_or_else(|| DefWindowProcW(h, m, wp, lp)),
@@ -558,6 +564,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_ICON => { on_found(wp); 0 }
+            wm::WM_SVN => { svn::ready(); 0 }
             WM_SEARCH => {
                 on_search_step(h, wm::SEARCH.take(wp));
                 0
@@ -655,7 +662,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_CLIPBOARDUPDATE => { PostMessageW(h, wm::WM_CLIPCUE, 0, 0); 0 }
             wm::WM_CLIPCUE => { clipcue::refresh(); 0 }
             WM_TIMER if wp == MOVE_TIMER => { finish_move(h); 0 }
-            WM_TIMER if !desk() && wp == 11 => { refresh_if_changed(h); 0 }
+            WM_TIMER if !desk() && wp == 11 => { refresh_if_changed(h); svn::tick(h); ui::refresh_dates(); 0 }
             WM_TIMER if !desk() && wp == 12 => {
                 KillTimer(h, 12);
                 // a name box was open: try again shortly
@@ -785,6 +792,7 @@ fn main() {
     unsafe {
         // DPI awareness is declared in the manifest. The screen DPI is just the startup default.
         ui::init_scale();
+        if !bin && !desktop { ui::init_browser_font(); }
         ui::gdiplus_start();
         ui::dark_mode();
         InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES });
@@ -840,7 +848,17 @@ fn main() {
             win
         };
         let mut msg = std::mem::zeroed();
+        let mut terminal_key = None;
         while GetMessageW(&mut msg, 0 as _, 0, 0) > 0 {
+            // F10 is a system key. Consume its release even if Ctrl was released first. A new
+            // press clears stale state when the terminal or UAC received the previous key-up.
+            if terminal_key == Some(msg.wParam) {
+                if matches!(msg.message, WM_KEYUP | WM_SYSKEYUP) { terminal_key = None; continue; }
+                if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                    if msg.lParam & (1 << 30) != 0 { continue; }
+                    terminal_key = None;
+                }
+            }
             let list = ST.with_borrow(|st| st.list);
             // Before translating or dispatching to the focused child: the list, address/search
             // edit and navigation all share the close-tab shortcut, but owned dialogs have their own root
@@ -848,25 +866,30 @@ fn main() {
             if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
                 && !browser.is_null() && GetAncestor(msg.hwnd, GA_ROOT) == browser && IsWindowEnabled(browser) != 0
             {
-                let mods = winrust_common::shortcuts::current_mods();
+                use winrust_common::shortcuts::{self, Action};
+                let (mods, vk) = (shortcuts::current_mods(), msg.wParam as u32);
+                let keys = shortcuts::snapshot();
                 if handlers::allow_close_tab_globally(msg.hwnd == list, mods)
-                    && winrust_common::shortcuts::get(winrust_common::shortcuts::Action::ExplorerCloseTab).matches(mods, msg.wParam as u32)
+                    && keys[Action::ExplorerCloseTab as usize].matches(mods, vk)
                 {
                     if msg.lParam & (1 << 30) == 0 { tab_close(browser); }
                     continue;
                 }
-            }
-            // F11 (configurable): the whole screen and back, as in Explorer (#779)
-            if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
-                && !browser.is_null() && GetAncestor(msg.hwnd, GA_ROOT) == browser
-            {
-                let mods = winrust_common::shortcuts::current_mods();
-                let vk = msg.wParam as u32;
-                if winrust_common::shortcuts::get(winrust_common::shortcuts::Action::ExplorerFullscreen).matches(mods, vk)
-                    && handlers::allow_fullscreen_key(focus_is_text_input(browser), mods, vk)
+                if let Some(action) = handlers::browser_key(&keys, mods, vk)
+                    .filter(|_| handlers::allow_browser_key(focus_is_text_input(browser), mods, vk))
                 {
-                    if msg.lParam & (1 << 30) == 0 {
-                        toggle_fullscreen(browser);
+                    if msg.lParam & (1 << 30) != 0 { continue; }
+                    match action {
+                        Action::ExplorerFullscreen => toggle_fullscreen(browser),
+                        Action::ExplorerTerminal | Action::ExplorerAdminTerminal => {
+                            terminal_key = Some(msg.wParam);
+                            let dir = cur_dir(); // active tab, never the selected child folder
+                            if console_dir(&dir) {
+                                if action == Action::ExplorerAdminTerminal { open_admin_term(browser, &dir); }
+                                else { open_term(browser, &dir); }
+                            }
+                        }
+                        _ => unreachable!(),
                     }
                     continue;
                 }

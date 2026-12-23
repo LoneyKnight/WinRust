@@ -187,7 +187,30 @@ pub(super) fn shown_name(name: &str, desktop: bool) -> String {
 pub(super) fn find_row(len: usize, start: usize, typed: &str, name_at: impl Fn(usize) -> Option<String>) -> Option<usize> {
     let typed = typed.to_lowercase();
     if typed.is_empty() || len == 0 { return None; }
-    (0..len).map(|k| (start.min(len) + k) % len).find(|&i| name_at(i).is_some_and(|n| n.to_lowercase().starts_with(&typed)))
+    let path_query = typed.contains([':', '\\', '/']);
+    (0..len).map(|k| (start.min(len) + k) % len).find(|&i| {
+        let Some(name) = name_at(i) else { return false };
+        // Search results store full paths. Match their filenames, keeping drive roots and explicit path prefixes intact.
+        let text = if path_query { name.as_str() } else {
+            name.rsplit_once(['\\', '/']).map(|(_, tail)| tail).filter(|tail| !tail.is_empty()).unwrap_or(&name)
+        };
+        text.to_lowercase().starts_with(&typed) || winrust_common::pinyin_match::starts_with(text, &typed)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn type_ahead_matches_pinyin_prefixes_on_names_and_search_results() {
+    let rows = [None, Some("诸神1"), Some(r"D:\资料\诸神2.xlsx"), Some(r"C:\"), Some("130级再平衡.xlsx")];
+    let find = |start, typed| find_row(rows.len(), start, typed, |i| rows[i].map(str::to_string));
+    assert_eq!(find(0, "ZS"), Some(1));
+    assert_eq!(find(2, "zhushen"), Some(2));
+    assert_eq!(find(3, "zs"), Some(1));
+    assert_eq!(find(0, "130jzph"), Some(4));
+    assert_eq!(find(0, "shen"), None);
+    assert_eq!(find(0, "zl"), None);
+    assert_eq!(find(0, "c"), Some(3));
+    assert_eq!(find(0, r"d:\资料"), Some(2));
 }
 
 pub(super) fn this_pc(path: &Path) -> bool { path.as_os_str() == THIS_PC }

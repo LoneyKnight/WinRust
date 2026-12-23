@@ -2,6 +2,7 @@
 //! (split out of main.rs; shares its items through `super::*`).
 
 use super::*;
+use winrust_common::pinyin_match;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, atomic::{AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire}}};
 
@@ -133,16 +134,16 @@ pub(super) fn map_drive_dialog(h: HWND) -> bool {
     }
 }
 
-/// Asks the rust-search service of drive `d` (see plugins/rust-search): terms in, one path per line out.
-/// None = no service for that drive or no access (its pipe is admin-only unless started with --allow).
-pub(super) fn ask(d: char, q: &str) -> Option<String> {
-    use std::{fs::OpenOptions, io::{Read, Write}};
-    let mut p = OpenOptions::new().read(true).write(true).open(format!(r"\\.\pipe\rs-search-{d}")).ok()?;
-    p.write_all(q.as_bytes()).ok()?;
-    let (mut out, mut chunk) = (Vec::new(), [0u8; 1 << 16]);
-    // the server ends its reply by hanging up, which surfaces as a read error: treat any error as EOF
-    while let Ok(n @ 1..) = p.read(&mut chunk) { out.extend_from_slice(&chunk[..n]); }
-    Some(String::from_utf8_lossy(&out).into_owned())
+/// Ask for transliteration only when a term can contain pinyin. Older services
+/// do not acknowledge the extension, so retry their standard literal query.
+fn indexed_reply(q: &str, mut ask: impl FnMut(&str) -> Option<String>) -> Option<String> {
+    let request = format!("{q}\n\\$Recycle.Bin");
+    if q.split_whitespace().any(|term| term.is_ascii() && !has_wildcards(term) && term.bytes().any(|b| b.is_ascii_alphabetic())) {
+        let reply = ask(&format!("{}{request}", pinyin_match::PREFIX))?;
+        if let Some(paths) = reply.strip_prefix(pinyin_match::ACK) { return Some(paths.to_string()); }
+    }
+    let reply = ask(&request)?;
+    if reply.trim().is_empty() { ask(q) } else { Some(reply) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -235,20 +236,13 @@ fn in_recycle_bin(path: &str) -> bool {
     path.split(['\\', '/']).any(|c| c.eq_ignore_ascii_case("$Recycle.Bin"))
 }
 
-fn query_pipes(drives: impl IntoIterator<Item = char>, q: &str) -> (Vec<Row>, String, bool) {
+fn query_pipes(drives: Vec<char>, q: &str, era: u32) -> (Vec<Row>, String, bool) {
     let mut rows = vec![];
     let mut more = String::new();
     let mut indexed = false;
-    // Ask the service to drop the Recycle Bin itself (one exclusion line after the query, common/src/search.rs `request`),
-    // so deleted files cannot fill its 100-row cut. A service from before exclusions returns nothing for such a request:
-    // ask the plain query then and filter here.
-    let request = format!("{q}\n\\$Recycle.Bin");
     for d in drives {
-        let reply = match ask(d, &request) {
-            Some(r) if !r.trim().is_empty() => r,
-            Some(_) => match ask(d, q) { Some(r) => r, None => continue },
-            None => continue,
-        };
+        if !wm::LISTING.is_live(era) { break; }
+        let Some(reply) = indexed_reply(q, |req| winrust_common::search::ask(d, req)?.ok()) else { continue };
         indexed = true;
         for line in reply.lines() {
             if line.starts_with("... ") { more = format!(", {}", line.trim_start_matches("... ")); continue; }
@@ -278,6 +272,7 @@ pub(super) struct SearchStep {
     pub done: bool,
     pub cut: bool,
     pub flipped: bool,
+    pub indexed_more: Option<String>,
 }
 
 /// Builds a null-terminated UTF-16 `\*` search pattern for `FindFirstFileExW`, adding `\\?\` or `\\?\UNC\`
@@ -345,23 +340,31 @@ fn prepare_search_list(h: HWND, q: &str, rows: Vec<Row>, title: &str, live: bool
     details::refresh();
 }
 
-fn start_local_search(h: HWND, root: PathBuf, q: String, where_: String) {
+fn start_search(h: HWND, root: PathBuf, q: String, where_: String, drives: Vec<char>) {
     let title = search_title(&q, 0, &where_, "", true);
     prepare_search_list(h, &q, Vec::new(), &title, true);
     let era = wm::LISTING.current();
     let hw = h as isize;
     std::thread::spawn(move || {
         let send = |step: SearchStep| { let _ = wm::SEARCH.post(hw, step); };
+        if !drives.is_empty() {
+            let (rows, more, indexed) = query_pipes(drives, &q, era);
+            if !wm::LISTING.is_live(era) { return; }
+            if indexed {
+                send(SearchStep { era, q, where_, rows, done: true, cut: false, flipped: false, indexed_more: Some(more) });
+                return;
+            }
+        }
         let (fallback, cut, flipped) = walk_local_search(
             &root,
             &q,
             2000,
             None,
             || !wm::LISTING.is_live(era),
-            |rows| send(SearchStep { era, q: q.clone(), where_: where_.clone(), rows, done: false, cut: false, flipped: false }),
+            |rows| send(SearchStep { era, q: q.clone(), where_: where_.clone(), rows, done: false, cut: false, flipped: false, indexed_more: None }),
         );
         if wm::LISTING.is_live(era) {
-            send(SearchStep { era, q, where_, rows: fallback, done: true, cut, flipped });
+            send(SearchStep { era, q, where_, rows: fallback, done: true, cut, flipped, indexed_more: None });
         }
     });
 }
@@ -380,7 +383,8 @@ pub(super) fn on_search_step(h: HWND, step: SearchStep) {
     put(list, LVM_SETITEMCOUNT, n, LVSICF_NOSCROLL);
     if step.done {
         SEARCH_LIVE.store(false, Relaxed);
-        let more = local_search_note(&step.q, step.cut, step.flipped);
+        unsafe { ui::measure_columns(list, true); }
+        let more = step.indexed_more.unwrap_or_else(|| local_search_note(&step.q, step.cut, step.flipped));
         let title = search_title(&step.q, n, &step.where_, &more, false);
         unsafe {
             SetWindowTextW(h, w(&title).as_ptr());
@@ -393,37 +397,23 @@ pub(super) fn on_search_step(h: HWND, step: SearchStep) {
 }
 
 /// Fills the list with search hits scoped to the current folder, current drive, or every drive.
-/// Indexed `rust-search` results appear immediately; folder and network-drive searches stream in
-/// the background using `FindFirstFileExW` without blocking the UI or cutting off slow shares.
+/// Indexed queries and folder walks both run off the UI thread. A new query, tab
+/// or folder discards old results through the same listing generation.
 /// Never call with ST borrowed.
 pub(super) fn search(h: HWND, q: &str) {
     let dir = cur_dir();
     let scope = effective_scope(ui::search_scope(), &dir);
     let folder_where = || t!(" в этой папке", " in this folder", ja: "（このフォルダー内）", pt: " nesta pasta", zh: "（仅此文件夹）", es: " en esta carpeta", de: " in diesem Ordner", fr: " dans ce dossier", tr: "  bu klasörde", tw: "（僅此資料夾）", ko: " (이 폴더)").to_string();
     match scope {
-        SearchScope::All => {
-            let (rows, more, indexed) = query_pipes('A'..='Z', q);
-            if indexed {
-                let title = search_title(q, rows.len(), "", &more, false);
-                prepare_search_list(h, q, rows, &title, false);
-            } else {
-                start_local_search(h, dir, q.to_string(), folder_where());
-            }
-        }
+        SearchScope::All => start_search(h, dir, q.to_string(), String::new(), winrust_common::search::drive_letters()),
         SearchScope::Drive => match drive_of(&dir) {
             Some(d) => {
                 let where_ = tf!(" на диске {}:", " on {}:", ja: "（{}: 内）", pt: " em {}:", zh: "（{}: 中）", es: " en {}:", de: " auf {}:", fr: " sur {} :", tr: " ({}:)", tw: "（{}: 中）", ko: " ({}:)", d);
-                let (rows, more, indexed) = query_pipes([d], q);
-                if indexed {
-                    let title = search_title(q, rows.len(), &where_, &more, false);
-                    prepare_search_list(h, q, rows, &title, false);
-                } else {
-                    start_local_search(h, PathBuf::from(format!("{d}:\\")), q.to_string(), where_);
-                }
+                start_search(h, PathBuf::from(format!("{d}:\\")), q.to_string(), where_, vec![d]);
             }
-            None => start_local_search(h, dir, q.to_string(), folder_where()),
+            None => start_search(h, dir, q.to_string(), folder_where(), vec![]),
         },
-        SearchScope::Folder => start_local_search(h, dir, q.to_string(), folder_where()),
+        SearchScope::Folder => start_search(h, dir, q.to_string(), folder_where(), vec![]),
     }
 }
 
@@ -477,6 +467,55 @@ fn wildcard_match(name: &str, pattern: &str) -> bool {
     }
     while pi < p.len() && p[pi] == '*' { pi += 1; }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod pinyin_tests {
+    use super::indexed_reply;
+    use winrust_common::pinyin_match::{ACK, PREFIX};
+
+    #[test]
+    fn indexed_pinyin_is_opt_in_and_older_services_still_work() {
+        let result = indexed_reply("zs", |req| {
+            assert_eq!(req, format!("{PREFIX}zs\n\\$Recycle.Bin"));
+            Some(format!("{ACK}D:\\诸神.xlsx\n"))
+        });
+        assert_eq!(result.as_deref(), Some("D:\\诸神.xlsx\n"));
+        assert_eq!(indexed_reply("zs", |_| Some(ACK.into())), Some(String::new()));
+        let mut calls = 0;
+        let result = indexed_reply("abc", |req| {
+            calls += 1;
+            Some(if req.starts_with(PREFIX) { String::new() } else { r"D:\abc.txt".into() })
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(result.as_deref(), Some(r"D:\abc.txt"));
+        for q in ["*.xlsx", "文档", "123"] {
+            assert!(indexed_reply(q, |req| { assert!(!req.starts_with(PREFIX)); None }).is_none());
+        }
+    }
+
+    #[test]
+    fn folder_search_matches_file_and_folder_names_but_keeps_wildcards_literal() {
+        use super::local_search;
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("rx-pinyin-test-{}", std::process::id()));
+        let dir = root.join("诸神");
+        let file = dir.join("130级再平衡.xlsx");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(&file, []).unwrap();
+        let (folders, _, _) = local_search(&root, "ZS");
+        let (files, _, _) = local_search(&root, "130jizaipingheng");
+        let (wild, _, _) = local_search(&root, "*jzph.xlsx");
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        fs::remove_dir(&root).unwrap();
+        assert_eq!(folders.len(), 1);
+        assert!(folders[0].dir && folders[0].name.ends_with("诸神"));
+        assert_eq!(files.len(), 1);
+        assert!(!files[0].dir && files[0].name.ends_with("130级再平衡.xlsx"));
+        assert!(wild.is_empty());
+    }
 }
 
 /// Breadth-first search using `FindFirstFileExW` (`FindExInfoBasic`, `FIND_FIRST_EX_LARGE_FETCH` with fallback to `0`)
@@ -543,7 +582,9 @@ fn walk_local_search(
                     let time = (u64::from(data.ftLastWriteTime.dwHighDateTime) << 32) | u64::from(data.ftLastWriteTime.dwLowDateTime);
                     Row { name: full.to_string_lossy().into_owned(), dir: is_dir, size, time, icon: -1, thumb: -2, hdr: false, grp: -1 }
                 };
-                let matched = if wildcard { wildcard_match(&name, &q_low) } else { lower.contains(&q_low) };
+                let matched = if wildcard { wildcard_match(&name, &q_low) } else {
+                    lower.contains(&q_low) || pinyin_match::matches(&name, &q_low)
+                };
                 if matched {
                     batch.push(make_row());
                     hits += 1;
@@ -569,7 +610,7 @@ fn walk_local_search(
 }
 
 /// Files and folders under `dir` whose name contains `q` (any case), as rows with absolute names.
-/// Synchronous wrapper kept for unit tests; interactive searches stream in the background via `start_local_search`.
+/// Synchronous wrapper kept for unit tests; interactive searches stream in the background via `start_search`.
 #[cfg(test)]
 pub(super) fn local_search(dir: &Path, q: &str) -> (Vec<Row>, bool, bool) {
     let mut out = Vec::new();

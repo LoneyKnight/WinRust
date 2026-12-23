@@ -77,12 +77,19 @@ pub(super) fn open_admin(h: HWND, dir: &Path, ps: bool) {
     let sys = PathBuf::from(String::from_utf16_lossy(&sys[..n]));
     let d = dir.to_string_lossy();
     let (exe, args) = if ps { (sys.join(r"WindowsPowerShell\v1.0\powershell.exe"), format!("-NoExit -Command \"{}\"", ps_cd(&d))) } else { (sys.join("cmd.exe"), cmd_args(&d)) };
-    let (f, a, v, cwd) = (w(&exe.to_string_lossy()), w(&args), w("runas"), w(&d));
+    run_admin(h, &exe, &args, dir);
+}
+
+fn run_admin(h: HWND, exe: &Path, args: &str, dir: &Path) {
+    let (f, a, v, cwd) = (w(&exe.to_string_lossy()), w(args), w("runas"), w(&dir.to_string_lossy()));
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
     sei.hwnd = h;
     sei.lpVerb = v.as_ptr(); sei.lpFile = f.as_ptr(); sei.lpParameters = a.as_ptr(); sei.lpDirectory = cwd.as_ptr(); sei.nShow = SW_SHOWNORMAL;
-    unsafe { ShellExecuteExW(&mut sei) }; // "No" in the prompt: nothing opens, nothing to report
+    if unsafe { ShellExecuteExW(&mut sei) } == 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(1223) { warn(h, &err.to_string()); } // ERROR_CANCELLED: declined UAC
+    }
 }
 
 pub(super) fn cmd_admin_label() -> &'static str { t!("Открыть cmd от имени администратора", "Open cmd as administrator", ja: "管理者としてコマンド プロンプトを開く", pt: "Abrir cmd como administrador", zh: "以管理员身份打开命令提示符", es: "Abrir cmd como administrador", de: "cmd als Administrator öffnen", fr: "Ouvrir l’invite de commandes en tant qu’administrateur", tr: "cmd'yi yönetici olarak aç", tw: "以系統管理員身分開啟命令提示字元") }
@@ -120,7 +127,25 @@ fn code_command(exe: &Path, paths: &[PathBuf]) -> std::process::Command {
 pub(super) fn open_term(h: HWND, dir: &Path) {
     if let Some(exe) = wt() {
         if let Err(e) = term_command(&exe, dir).spawn() { warn(h, &e.to_string()); }
+    } else {
+        open_cmd(dir);
     }
+}
+
+// Pass a single literal argument, never a script. A drive root must not end in a backslash
+// immediately before the closing quote. Elevation can discard the initial working directory.
+fn pwsh_dir_args(dir: &Path) -> String {
+    let d = dir.to_string_lossy();
+    let suffix = if d.ends_with('\\') { "." } else { "" };
+    format!("-WorkingDirectory \"{d}{suffix}\"")
+}
+
+pub(super) fn open_admin_term(h: HWND, dir: &Path) {
+    // Let Windows host the elevated shell in the user's default terminal. Never resolve an
+    // elevated executable via the browsed directory, PATH or a per-user app alias.
+    let pwsh = PathBuf::from(winrust_common::launch::program_files_dir()).join(r"PowerShell\7\pwsh.exe");
+    if pwsh.is_file() { run_admin(h, &pwsh, &pwsh_dir_args(dir), dir); }
+    else { open_admin(h, dir, true); }
 }
 
 pub(super) fn open_code(h: HWND, paths: &[PathBuf]) {
@@ -169,13 +194,51 @@ pub(super) fn open_tab_label() -> &'static str { t!("Открыть в ново�
 
 pub(super) const MENU_CALC_SIZE: u32 = 0x901B;
 
+pub(super) fn winrust_menu_label() -> &'static str {
+    t!("Меню WinRust…", "WinRust menu…", ja: "WinRust メニュー…", pt: "Menu do WinRust…", zh: "WinRust 快捷菜单…",
+        cs: "Nabídka WinRust…", es: "Menú de WinRust…", de: "WinRust-Menü…", fr: "Menu WinRust…", tr: "WinRust menüsü…", tw: "WinRust 快捷選單…", ko: "WinRust 메뉴…")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuOrder { ShellFirst, QuickFirst, ShellOnly, QuickOnly }
+
+/// The Shell binds selected child IDs to one parent. Search hits may span multiple folders.
+fn menu_order(paths: &[PathBuf], desktop: bool, busy: bool, shift: bool) -> MenuOrder {
+    if paths.iter().any(sh::is_portable) { return MenuOrder::ShellOnly; }
+    if !desktop && paths.windows(2).any(|pair| pair[0].parent() != pair[1].parent()) {
+        return MenuOrder::QuickOnly;
+    }
+    if busy { return MenuOrder::ShellOnly; }
+    if !desktop && paths.iter().all(|p| p.is_absolute()) { return MenuOrder::ShellFirst; }
+    if shift { MenuOrder::ShellOnly } else { MenuOrder::QuickFirst }
+}
+
+/// Only the first menu can offer the other one. A failed Shell query falls back to WinRust,
+/// whereas cancelling a visible menu always ends the interaction.
+fn pick_menu(order: MenuOrder, shell: impl FnOnce() -> windows::core::Result<sh::MenuChoice>,
+    quick: impl FnOnce(bool) -> u32) -> windows::core::Result<sh::MenuChoice> {
+    let id = match order {
+        MenuOrder::ShellOnly => return shell(),
+        MenuOrder::QuickOnly => quick(false),
+        MenuOrder::ShellFirst => match shell() {
+            Err(_) | Ok(sh::MenuChoice::Custom(MENU_MORE)) => quick(false),
+            result => return result,
+        },
+        MenuOrder::QuickFirst => match quick(true) {
+            MENU_MORE => return shell(),
+            id => id,
+        },
+    };
+    Ok(if id == 0 { sh::MenuChoice::Dismissed } else { sh::MenuChoice::Custom(id) })
+}
+
 pub(super) fn calc_size_label() -> &'static str { t!("Вычислить размер", "Calculate size", ja: "サイズを計算", pt: "Calcular tamanho", zh: "计算大小", es: "Calcular tamaño", de: "Größe berechnen", fr: "Calculer la taille", tr: "Boyutu hesapla", tw: "計算大小", ko: "크기 계산") }
 
 pub(super) fn calc_all_sizes_label() -> &'static str { t!("Вычислить размеры папок", "Calculate folder sizes", ja: "フォルダーのサイズを計算", pt: "Calcular tamanhos das pastas", zh: "计算文件夹大小", es: "Calcular tamaños de carpetas", de: "Ordnergrößen berechnen", fr: "Calculer la taille des dossiers", tr: "Klasör boyutlarını hesapla", tw: "計算資料夾大小", ko: "폴더 크기 계산") }
 
 /// The short menu for the selection: WinRust's own, so it shows at once. `extra` = the items the long menu has on top,
 /// their labels are reused here. Returns `(picked_id, share_entries)` (id 0: none).
-pub(super) fn quick_menu(h: HWND, paths: &[PathBuf], extra: &[(u32, &str)], at: Option<POINT>) -> (u32, Vec<share::ShareEntry>) {
+fn quick_menu(h: HWND, paths: &[PathBuf], extra: &[(u32, &str)], at: Option<POINT>, more: bool) -> (u32, Vec<share::ShareEntry>) {
     let single = paths.len() == 1;
     unsafe {
         let m = CreatePopupMenu();
@@ -205,23 +268,25 @@ pub(super) fn quick_menu(h: HWND, paths: &[PathBuf], extra: &[(u32, &str)], at: 
         reuse(if extra.iter().any(|e| e.0 == MENU_TERM) { MENU_TERM } else { MENU_CMD }, "\u{E756}");
         reuse(MENU_CODE, "\u{E943}");
         reuse(MENU_PIN, "\u{E718}");
+        reuse(MENU_GROUP, "\u{E8B7}");
         menu::sep(m);
         reuse(MENU_CALC_SIZE, "\u{E9D9}");
         add(MENU_PROPERTIES, "\u{E946}", properties_label());
-        add(MENU_MORE, "\u{E712}", more_label());
+        if more { add(MENU_MORE, "\u{E712}", more_label()); }
         (menu::track_at(h, m, at) as u32, share_entries)
     }
 }
 
-/// The menu for the selection: the short one first, the shell's own behind "Show more options".
+/// Real files and folders expose registered Shell extensions on the first right-click.
 pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
+    if paths.is_empty() { return; }
     if zipx::split_zip(dir).is_some() { return zip_menu(h, paths); }
     let mut extra = vec![
         (MENU_CMD, cmd_label()),
         (MENU_ZIP, t!("Сжать в ZIP", "Compress to ZIP", ja: "ZIP に圧縮", pt: "Compactar em ZIP", zh: "压缩为 ZIP", es: "Comprimir en ZIP", de: "In ZIP-Datei komprimieren", fr: "Compresser en ZIP", tr: "ZIP olarak sıkıştır", tw: "壓縮為 ZIP")),
     ];
     if !desk() && matches!(paths, [p] if p.is_dir()) { extra.insert(0, (MENU_OPEN_TAB, open_tab_label())); }
-    if !paths.is_empty() && code().is_some() && (paths.len() == 1 || paths.iter().all(|p| p.is_file())) {
+    if code().is_some() && (paths.len() == 1 || paths.iter().all(|p| p.is_file())) {
         extra.insert(1, (MENU_CODE, code_label()));
     }
     let here = match paths { [p] if p.is_dir() => p.as_path(), _ => dir };
@@ -240,32 +305,30 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
     if let [p] = paths { if is_wallpaper_image(p) { extra.push((MENU_WALLPAPER, t!("Сделать фоновым изображением рабочего стола", "Set as desktop background", ja: "デスクトップの背景に設定", pt: "Definir como plano de fundo da área de trabalho", zh: "设置为桌面背景", es: "Establecer como fondo de escritorio", de: "Als Desktophintergrund festlegen", fr: "Choisir comme arrière-plan du Bureau", tr: "Masaüstü arka planı olarak ayarla", tw: "設定為桌面背景"))); } }
     let pin = match paths { [path] => ui::pin_action(path), _ => None };
     if let Some(action) = pin { extra.push((MENU_PIN, action.label())); }
+    if !desk() && paths.iter().all(|p| p.is_dir()) {
+        extra.push((MENU_GROUP, favorites::labels::add_to()));
+    }
     if can_calc_folder_sizes(dir) && ST.with_borrow(|st| !folder_names_for(dir, &st.rows, paths).is_empty()) {
         extra.push((MENU_CALC_SIZE, calc_size_label()));
     }
-    let extra = if jobs::busy() || paths.iter().any(sh::is_portable) { &[][..] } else { &extra[..] };
-    // where the click was: the long menu opens at the same spot as the short one
+    let busy = jobs::busy();
+    let order = menu_order(paths, desk(), busy, unsafe { GetKeyState(0x10) } < 0);
+    if busy || paths.iter().any(sh::is_portable) { extra.clear(); }
+    if order == MenuOrder::ShellFirst { extra.push((MENU_MORE, winrust_menu_label())); }
+    // Open both menus at the same screen point.
     let at = at.or_else(|| unsafe {
         let mut pt: POINT = std::mem::zeroed();
         GetCursorPos(&mut pt);
         Some(pt)
     });
-    // Windows' menu waits for every extension before it shows. It comes first only when there is nothing of ours to offer
-    // (a phone, a running job) or with Shift, which asks for its extended verbs.
-    let picked = if extra.is_empty() || unsafe { GetKeyState(0x10) } < 0 {
-        sh::show(h, paths, extra, at, true)
-    } else {
-        let (id, share_entries) = quick_menu(h, paths, extra, at);
-        match id {
-            0 => return,
-            MENU_MORE => sh::show(h, paths, extra, at, true),
-            id if share::is_share_id(id) => {
-                share::execute(h, id, &share_entries, paths);
-                return;
-            }
-            id => Ok(sh::MenuChoice::Custom(id)),
+    let picked = pick_menu(order, || sh::show(h, paths, &extra, at, true), |more| {
+        let (id, share_entries) = quick_menu(h, paths, &extra, at, more);
+        if share::is_share_id(id) {
+            share::execute(h, id, &share_entries, paths);
+            return 0;
         }
-    };
+        id
+    });
     match picked {
         Ok(sh::MenuChoice::Custom(MENU_OPEN)) => for p in paths { unsafe { activate(h, p.clone(), p.is_dir()) } },
         Ok(sh::MenuChoice::Custom(MENU_OPEN_TAB)) => if let [p] = paths { tab_open(p.clone()); },
@@ -296,6 +359,7 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
         Ok(sh::MenuChoice::Custom(MENU_CMD_ADMIN)) => open_admin(h, here, false),
         Ok(sh::MenuChoice::Custom(MENU_PS_ADMIN)) => open_admin(h, here, true),
         Ok(sh::MenuChoice::Custom(MENU_CODE)) => open_code(h, paths),
+        Ok(sh::MenuChoice::Custom(MENU_GROUP)) => favorites::add_to_menu(h, paths, at),
         Ok(sh::MenuChoice::Custom(MENU_PIN)) => { if let Some(action) = pin { edit_pin(h, &paths[0], action); } }
         Ok(sh::MenuChoice::Custom(MENU_RENAME)) | Ok(sh::MenuChoice::Rename) => unsafe {
             let (list, ..) = selected();
@@ -311,7 +375,8 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
             jobs::zip(h as isize, paths.to_vec(), dest);
         }
         Ok(sh::MenuChoice::Custom(MENU_EXTRACT)) => _ = jobs::extract(h as isize, paths.to_vec(), dir.to_path_buf()),
-        Ok(sh::MenuChoice::Dismissed) | Err(_) if desk() => {} // keep the desktop selection when no command ran
+        Ok(sh::MenuChoice::Dismissed) => {}
+        Err(_) if desk() => {} // keep the desktop selection when no command ran
         _ => reload(h),
     }
 }
@@ -331,14 +396,17 @@ fn pins_saved(h: HWND, saved: std::io::Result<()>) {
         warn(h, &tf!("Не удалось сохранить быстрый доступ: {}", "Couldn't save Quick access: {}", ja: "クイック アクセスを保存できませんでした: {}", pt: "Não foi possível salvar o Acesso rápido: {}", zh: "无法保存快速访问：{}", tw: "無法儲存快速存取：{}", e));
         return;
     }
+    notify_pins(h);
+}
+
+pub(super) fn notify_pins(h: HWND) {
     ui::nav_refresh_pins();
     let message = pins::changed_msg();
     if message != 0 { unsafe { PostMessageW(HWND_BROADCAST, message, h as usize, 0); } }
 }
 
-/// The short menu for a row of the left pane: WinRust's own, so it shows at once; the Shell's long menu is one click away.
-/// Returns the picked id (0: none).
-fn quick_nav_menu(h: HWND, path: &Path, pinned: bool, onedrive: Option<(u32, &str)>, at: POINT) -> u32 {
+/// The short menu for a row of the left pane, also available for a disconnected pin.
+fn quick_nav_menu(h: HWND, path: &Path, pinned: bool, onedrive: Option<(u32, &str)>, at: POINT, more: bool) -> u32 {
     let real = path.is_absolute(); // no This PC / Recycle Bin: those have no folder of their own
     unsafe {
         let m = CreatePopupMenu();
@@ -353,19 +421,12 @@ fn quick_nav_menu(h: HWND, path: &Path, pinned: bool, onedrive: Option<(u32, &st
             if wt().is_some() { add(MENU_TERM, "\u{E756}", term_label()); } else { add(MENU_CMD, "\u{E756}", cmd_label()); }
             add(MENU_PROPERTIES, "\u{E946}", properties_label());
         }
-        menu::sep(m);
-        add(MENU_MORE, "\u{E712}", more_label());
+        if more {
+            menu::sep(m);
+            add(MENU_MORE, "\u{E712}", more_label());
+        }
         menu::track_at(h, m, Some(at)) as u32
     }
-}
-
-/// The Shell's own long menu for a row of the left pane (Shift, "Show more options", or a disconnected pin).
-fn shell_nav_menu(h: HWND, path: &Path, pinned: bool, onedrive: Option<(u32, &str)>, at: POINT) -> windows::core::Result<sh::MenuChoice> {
-    let paths = [path.to_path_buf()];
-    let mut extra = vec![];
-    if pinned { extra.push((MENU_PIN, pins::Action::Unpin.label())); }
-    extra.extend(onedrive);
-    sh::show(h, &paths, &extra, (!extra.is_empty()).then_some(at), false)
 }
 
 fn open_nav(h: HWND, path: &Path) {
@@ -381,16 +442,18 @@ pub(super) fn nav_menu(h: HWND, path: PathBuf, pinned_row: bool, row: usize, at:
     } else if row == ui::HOME_ROW && ui::onedrive_hidden() && ui::onedrive().is_some() {
         Some((MENU_SHOW_ONEDRIVE, t!("Показать OneDrive в быстром доступе", "Show OneDrive in Quick access", ja: "OneDrive をクイック アクセスに表示する", pt: "Mostrar o OneDrive no Acesso rápido", zh: "在快速访问中显示 OneDrive", es: "Mostrar OneDrive en Acceso rápido", de: "OneDrive im Schnellzugriff anzeigen", fr: "Afficher OneDrive dans l’accès rapide", tr: "OneDrive’ı hızlı erişimde göster", tw: "在快速存取中顯示 OneDrive")))
     } else { None };
-    // Windows' menu waits for every extension it has. Ours shows at once; Shift asks the Shell for its extended verbs.
-    let picked = if unsafe { GetKeyState(0x10) } < 0 {
-        shell_nav_menu(h, &path, pinned_row, onedrive, at)
-    } else {
-        match quick_nav_menu(h, &path, pinned_row, onedrive, at) {
-            0 => return,
-            MENU_MORE => shell_nav_menu(h, &path, pinned_row, onedrive, at),
-            id => Ok(sh::MenuChoice::Custom(id)),
+    let paths = std::slice::from_ref(&path);
+    let order = menu_order(paths, desk(), false, unsafe { GetKeyState(0x10) } < 0);
+    let picked = pick_menu(order, || {
+        let mut extra = vec![];
+        if pinned_row { extra.push((MENU_PIN, pins::Action::Unpin.label())); }
+        extra.extend(onedrive);
+        if order == MenuOrder::ShellFirst {
+            extra.push((MENU_OPEN_TAB, open_tab_label()));
+            extra.push((MENU_MORE, winrust_menu_label()));
         }
-    };
+        sh::show(h, paths, &extra, Some(at), false)
+    }, |more| quick_nav_menu(h, &path, pinned_row, onedrive, at, more));
     match picked {
         Ok(sh::MenuChoice::Custom(MENU_OPEN)) => open_nav(h, &path),
         Ok(sh::MenuChoice::Custom(MENU_OPEN_TAB)) => tab_open(path.clone()),
@@ -406,6 +469,7 @@ pub(super) fn nav_menu(h: HWND, path: PathBuf, pinned_row: bool, row: usize, at:
         Ok(sh::MenuChoice::Custom(MENU_TERM)) => open_term(h, &path),
         Ok(sh::MenuChoice::Custom(MENU_CMD)) => open_cmd(&path),
         Ok(sh::MenuChoice::Custom(MENU_PROPERTIES)) => properties(&path),
+        Ok(sh::MenuChoice::Dismissed) => {}
         Ok(_) => ui::nav_refresh(), // e.g. a drive was ejected
         Err(_) if pinned_row => unsafe {
             // The Shell may not have a menu for a disconnected folder. Its shortcut can still be removed.
@@ -420,6 +484,38 @@ pub(super) fn nav_menu(h: HWND, path: PathBuf, pinned_row: bool, row: usize, at:
 }
 
 #[cfg(test)]
+mod menu_tests {
+    use super::{*, MenuOrder::*, sh::MenuChoice::*};
+
+    #[test]
+    fn shell_first_for_files_and_nav_only_with_a_common_parent() {
+        let files = [PathBuf::from(r"C:\work\a"), PathBuf::from(r"C:\work\b")];
+        let search = [PathBuf::from(r"C:\work\a"), PathBuf::from(r"D:\work\a")];
+        for shift in [false, true] {
+            assert_eq!(menu_order(&files, false, false, shift), ShellFirst);
+            assert_eq!(menu_order(&files[..1], false, false, shift), ShellFirst);
+            assert_eq!(menu_order(&search, false, false, shift), QuickOnly);
+        }
+        assert_eq!(menu_order(&files, true, false, false), QuickFirst);
+        assert_eq!(menu_order(&files, true, false, true), ShellOnly);
+        assert_eq!(menu_order(&[THIS_PC.into()], false, false, false), QuickFirst);
+        assert_eq!(menu_order(&[sh::PORTABLE.into()], false, false, false), ShellOnly);
+        assert_eq!(menu_order(&files, false, true, false), ShellOnly);
+    }
+
+    #[test]
+    fn fallback_is_one_way_and_cancelling_never_opens_a_second_menu() {
+        let quick = |more: bool| { assert!(!more); MENU_GROUP };
+        let failed = || Err(windows::core::Error::empty());
+        assert!(matches!(pick_menu(ShellFirst, failed, quick), Ok(Custom(MENU_GROUP))));
+        assert!(matches!(pick_menu(ShellFirst, || Ok(Custom(MENU_MORE)), quick), Ok(Custom(MENU_GROUP))));
+        assert!(matches!(pick_menu(QuickOnly, || panic!(), quick), Ok(Custom(MENU_GROUP))));
+        assert!(matches!(pick_menu(ShellFirst, || Ok(Dismissed), |_| panic!()), Ok(Dismissed)));
+        assert!(matches!(pick_menu(QuickFirst, || panic!(), |_| 0), Ok(Dismissed)));
+    }
+}
+
+#[cfg(test)]
 mod launch_tests {
     use super::*;
     #[test]
@@ -427,6 +523,13 @@ mod launch_tests {
         let paths = [PathBuf::from(r"C:\my project\a b.rs"), PathBuf::from(r"D:\ä & b\test;2.rs")];
         let cmd = code_command(Path::new("Code.exe"), &paths);
         assert!(cmd.get_args().eq(paths.iter().map(|p| p.as_os_str())));
+    }
+    #[test]
+    fn elevated_terminal_passes_one_literal_directory_even_at_a_drive_root() {
+        assert_eq!(pwsh_dir_args(Path::new(r"D:\")), r#"-WorkingDirectory "D:\.""#);
+        let dir = Path::new(r"\\server\共享\[配置] a;b & 'c' %PATH%");
+        assert_eq!(pwsh_dir_args(dir), r#"-WorkingDirectory "\\server\共享\[配置] a;b & 'c' %PATH%""#);
+        assert!(!console_dir(Path::new(THIS_PC)));
     }
     #[test]
     fn terminal_keeps_special_characters_out_of_its_command_line() {

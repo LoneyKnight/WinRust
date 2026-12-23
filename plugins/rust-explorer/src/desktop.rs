@@ -210,6 +210,28 @@ pub(super) fn set_icons_hidden(hide: bool) {
 /// Right click on empty space: the folder's own menu.
 #[allow(unsafe_op_in_unsafe_fn)]
 pub(super) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
+    // The toolbar's overflow button still goes straight to WinRust's view,
+    // sort and folder settings. A right click shows the folder's Shell verbs.
+    let dir = cur_dir();
+    if let Some(point) = at.filter(|_| !desk() && dir.is_absolute() && !in_zip() && !sh::is_portable(&dir) && !ui::searching()) {
+        let refresh = t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", cs: "Aktualizovat", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理", ko: "새로 고침");
+        let mut extra = vec![(MENU_MORE, winrust_menu_label()), (MENU_REFRESH, refresh)];
+        if sh::can_paste() {
+            extra.push((MENU_PASTE, t!("Вставить", "Paste", ja: "貼り付け", pt: "Colar", zh: "粘贴", cs: "Vložit", es: "Pegar", de: "Einfügen", fr: "Coller", tr: "Yapıştır", tw: "貼上", ko: "붙여넣기")));
+        }
+        match sh::show_background(h, &dir, &extra, point) {
+            Ok(sh::MenuChoice::Custom(MENU_MORE)) | Err(_) => {} // WinRust menu below
+            Ok(sh::MenuChoice::Custom(MENU_PROPERTIES)) => return properties(&dir),
+            Ok(sh::MenuChoice::Custom(MENU_REFRESH)) => { reload(h); return; }
+            Ok(sh::MenuChoice::Paste | sh::MenuChoice::Custom(MENU_PASTE)) => { paste(h, &dir); reload(h); return; }
+            Ok(sh::MenuChoice::Shell { mutates }) => {
+                if mutates { record_unsupported(); }
+                reload(h);
+                return;
+            }
+            Ok(_) => return,
+        }
+    }
     if this_pc(&cur_dir()) {
         let menu = CreatePopupMenu();
         menu::item(menu, 1, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理"), false);

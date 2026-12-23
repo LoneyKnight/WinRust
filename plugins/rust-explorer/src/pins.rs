@@ -4,6 +4,8 @@ use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_D
 use windows_sys::Win32::{Foundation::*, Globalization::{CSTR_EQUAL, CompareStringOrdinal}, System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject}, UI::WindowsAndMessaging::RegisterWindowMessageW};
 use winrust_common::t;
 
+pub mod groups;
+
 const HEADER: &str = "# WinRust Quick access v1";
 
 pub struct KnownFolder { pub path: PathBuf, pub label: &'static str, pub glyph: &'static str }

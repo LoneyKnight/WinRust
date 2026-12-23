@@ -198,7 +198,14 @@ pub fn open_portable(h: *mut c_void, p: &PathBuf) -> Result<()> {
     }
 }
 
-fn wide(p: &PathBuf) -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() }
+/// A folder opened by another app may use '/' (and joining a row can mix both separators).
+/// Shell parsing rejects those paths with E_INVALIDARG even though listing the directory works.
+fn wide(p: &Path) -> Vec<u16> {
+    let absolute = p.is_absolute();
+    p.as_os_str().encode_wide()
+        .map(|c| if absolute && c == b'/' as u16 { b'\\' as u16 } else { c })
+        .chain([0]).collect()
+}
 
 /// The shell item of a path: a file, or something on a phone (listed before).
 fn item(p: &PathBuf) -> Result<IShellItem> {
@@ -377,7 +384,7 @@ pub fn rename(h: *mut c_void, from: &PathBuf, new: &str) -> Outcome {
             let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
             fo.SetOwnerWindow(HWND(h))?;
             fo.SetOperationFlags(FOF_ALLOWUNDO)?;
-            fo.RenameItem(&item(from)?, PCWSTR(wide(&PathBuf::from(new)).as_ptr()), None)?;
+            fo.RenameItem(&item(from)?, PCWSTR(wide(Path::new(new)).as_ptr()), None)?;
             Ok(fo)
         };
         match run() {
@@ -419,8 +426,7 @@ pub fn start_thumbs(main: isize) {
 /// the file when it is not there.
 unsafe fn picture(path: &std::path::Path, t: i32, make: bool) -> Option<windows::Win32::Graphics::Gdi::HBITMAP> {
     unsafe {
-        let norm = PathBuf::from(path.to_string_lossy().replace('/', "\\"));
-        let f = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide(&norm).as_ptr()), None).ok()?;
+        let f = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide(path).as_ptr()), None).ok()?;
         // never bigger than the cell: a folder asked at 144 px came back 256 px and pad() cut it off (#988)
         if make { return f.GetImage(SIZE { cx: t, cy: t }, SIIGBF_RESIZETOFIT).ok(); }
         let bmp = f.GetImage(SIZE { cx: t, cy: t }, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY).ok()?;
@@ -488,15 +494,20 @@ pub unsafe fn pad_group(src: *mut c_void) -> *mut c_void {
 /// Puts `paths` on the system clipboard like Explorer: the shell's own data object plus the "Preferred DropEffect"
 /// marker (copy or cut), so Ctrl+V works in a real Explorer window and in other file managers.
 pub fn clip_set(h: *mut c_void, paths: &[PathBuf], cut: bool) -> Result<()> {
+    let data = clipboard_data(h, paths, cut)?;
+    unsafe { OleSetClipboard(&data) }
+}
+
+fn clipboard_data(h: *mut c_void, paths: &[PathBuf], cut: bool) -> Result<IDataObject> {
     unsafe {
-        let data: IDataObject = ui(HWND(h), paths)?;
+        let data = data_object_for(h, paths)?;
         let fmt = FORMATETC { cfFormat: RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
         let hg = GlobalAlloc(GMEM_MOVEABLE, 4)?;
         *(GlobalLock(hg) as *mut u32) = if cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 };
         let _ = GlobalUnlock(hg);
         let med = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: hg }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
         data.SetData(&fmt, &med, true)?; // the data object owns the memory from here
-        OleSetClipboard(&data)
+        Ok(data)
     }
 }
 
@@ -578,11 +589,12 @@ pub fn data_object_for(h: *mut c_void, paths: &[PathBuf]) -> Result<IDataObject>
 
 fn selection_ui<T: Interface>(h: HWND, paths: &[PathBuf], desktop: bool) -> Result<T> {
     unsafe {
+        if paths.is_empty() { return Err(E_INVALIDARG.into()); }
         let mut abs = Pidls(vec![]);
         for p in paths {
             abs.0.push(SHGetIDListFromObject(&item(p)?)?);
         }
-        if desktop && paths.windows(2).any(|p| p[0].parent() != p[1].parent()) {
+        if (desktop || paths.iter().all(|p| p.is_absolute())) && paths.windows(2).any(|p| p[0].parent() != p[1].parent()) {
             // User and Public Desktop files have different filesystem parents. Binding a Public Desktop
             // child ID to the first item's folder can target another file with the same name.
             // Parse each path through the Desktop folder so its PIDL is a real Desktop child on every Windows
@@ -611,7 +623,7 @@ const QUERY_TIMEOUT_MS: u64 = 4_000;
 #[derive(Clone)]
 enum MenuMessages {
     Native(IContextMenu2),
-    Themed(IContextMenu3),
+    Extended(IContextMenu3),
 }
 
 thread_local! { static MENU_MESSAGES: RefCell<Option<MenuMessages>> = const { RefCell::new(None) }; }
@@ -621,6 +633,10 @@ static MENU_HOST_REG: std::sync::Once = std::sync::Once::new();
 struct MenuMessagesGuard;
 impl MenuMessagesGuard {
     fn set(msg: Option<MenuMessages>) -> Self { MENU_MESSAGES.set(msg); Self }
+    fn for_shell(cm: &IContextMenu) -> Self {
+        Self::set(cm.cast::<IContextMenu3>().ok().map(MenuMessages::Extended)
+            .or_else(|| cm.cast::<IContextMenu2>().ok().map(MenuMessages::Native)))
+    }
 }
 impl Drop for MenuMessagesGuard {
     fn drop(&mut self) { MENU_MESSAGES.set(None); }
@@ -633,7 +649,7 @@ pub fn menu_msg(m: u32, wp: usize, lp: isize) -> Option<isize> {
     let active = MENU_MESSAGES.with_borrow(|c| c.clone())?;
     unsafe {
         match active {
-            MenuMessages::Themed(cm) => {
+            MenuMessages::Extended(cm) => {
                 let mut result = LRESULT(handled);
                 cm.HandleMenuMsg2(m, WPARAM(wp), LPARAM(lp), Some(&mut result)).ok()?;
                 Some(if handled != 0 { handled } else { result.0 })
@@ -730,6 +746,49 @@ pub(crate) fn keep_on_screen(before: Vec<isize>) {
 
 pub enum MenuChoice { Dismissed, Shell { mutates: bool }, Delete, Rename, Paste, Custom(u32) }
 
+/// File-list Copy/Cut use the same data object as Ctrl+C/X. Its OLE owner must outlive the
+/// short-lived menu thread. Other callers (e.g. a sidebar menu) don't handle these IDs.
+fn selection_choice(verb: Option<&str>, paths: &[PathBuf], file_list: bool) -> Option<MenuChoice> {
+    let id = match verb? {
+        "open" if matches!(paths, [p] if p.is_dir()) => super::MENU_OPEN,
+        "copy" if file_list => super::MENU_COPY,
+        "cut" if file_list => super::MENU_CUT,
+        _ => return None,
+    };
+    Some(MenuChoice::Custom(id))
+}
+
+/// Commands that need the caller's paths or undo state instead of an IContextMenu invocation.
+fn host_choice(verb: Option<&str>, paths: &[PathBuf], desktop: bool, undoable: bool) -> Option<MenuChoice> {
+    match verb? {
+        // Without Explorer's folder view the Shell can resolve Properties against the desktop.
+        // Return the verb to the UI thread, which still has the exact menu targets (#1106 for the bin).
+        "properties" if matches!(paths, [p] if super::is_bin(p))
+            || (!desktop && !paths.is_empty() && paths.iter().all(|p| p.is_absolute() && !is_portable(p))) =>
+            Some(MenuChoice::Custom(super::MENU_PROPERTIES)),
+        "delete" if undoable => Some(MenuChoice::Delete),
+        "rename" if undoable => Some(MenuChoice::Rename),
+        "paste" if undoable => Some(MenuChoice::Paste),
+        _ => None,
+    }
+}
+
+#[test]
+fn properties_uses_the_menu_target_without_requiring_undo_support() {
+    let dir = PathBuf::from(r"D:\working folder");
+    let child = dir.join("child");
+    for paths in &[vec![dir.clone()], vec![child.clone()], vec![dir, child], vec![PathBuf::from(r"D:\")]] {
+        for undoable in [true, false] {
+            assert!(matches!(host_choice(Some("properties"), paths, false, undoable), Some(MenuChoice::Custom(super::MENU_PROPERTIES))));
+        }
+    }
+    assert!(host_choice(Some("properties"), &[], false, true).is_none());
+    assert!(host_choice(Some("properties"), &[PORTABLE.into()], false, true).is_none());
+    assert!(host_choice(Some("properties"), &[PathBuf::from(r"D:\other")], true, true).is_none());
+    assert!(host_choice(Some("svnproperties"), &[PathBuf::from(r"D:\work")], false, true).is_none());
+    assert!(matches!(host_choice(Some("properties"), &[super::BIN.into()], true, false), Some(MenuChoice::Custom(super::MENU_PROPERTIES))));
+}
+
 fn command_verb(cm: &IContextMenu, id: i32) -> Option<String> {
     unsafe {
         let mut verb = [0u16; 128];
@@ -760,8 +819,8 @@ unsafe extern "system" fn menu_host_proc(h: windows_sys::Win32::Foundation::HWND
                 if super::menu::themed_shell_active() { super::menu::init_shell_popup(wp as _); }
                 res.unwrap_or_else(|| windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(h, m, wp, lp))
             }
-            super::WM_MENUCHAR if super::menu::themed_shell_active() => menu_msg(m, wp, lp).filter(|&r| r != 0)
-                .or_else(|| super::menu::menu_char(lp as _, wp as u16))
+            super::WM_MENUCHAR => menu_msg(m, wp, lp).filter(|&r| r != 0)
+                .or_else(|| super::menu::themed_shell_active().then(|| super::menu::menu_char(lp as _, wp as u16)).flatten())
                 .unwrap_or_else(|| windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(h, m, wp, lp)),
             super::WM_DRAWITEM | super::WM_MEASUREITEM => menu_msg(m, wp, lp)
                 .unwrap_or_else(|| windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(h, m, wp, lp)),
@@ -787,6 +846,27 @@ unsafe fn invoke_shell_verb(cm: &IContextMenu, hwnd: HWND, id: i32, pt: POINT, w
     res
 }
 
+/// Keep the frequent actions at the top and put the longer list of WinRust
+/// tools under one heading. Leave all extension entries and their IDs intact.
+unsafe fn insert_extras(menu: HMENU, extra: &[(u32, String)], compact: bool) {
+    if extra.is_empty() { return; }
+    unsafe {
+        let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+        let direct = |id| matches!(id, super::MENU_OPEN_TAB | super::MENU_RENAME | super::MENU_GROUP);
+        let tools = if compact && extra.len() > 4 { CreatePopupMenu().ok() } else { None };
+        let tools = tools.filter(|sub| {
+            if InsertMenuW(menu, 0, MF_BYPOSITION | MF_POPUP, sub.0 as usize, w!("WinRust")).is_ok() { return true; }
+            let _ = DestroyMenu(*sub);
+            false
+        });
+        for (id, text) in extra.iter().rev() {
+            let target = tools.filter(|_| !direct(*id)).unwrap_or(menu);
+            let label: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            let _ = InsertMenuW(target, 0, MF_BYPOSITION | MF_STRING, *id as usize, PCWSTR(label.as_ptr()));
+        }
+    }
+}
+
 /// Runs the shell menu synchronously on the current thread (used only for MTP portable items whose IShellItem lives in main TLS).
 unsafe fn show_inline(hwnd: HWND, paths: &[PathBuf], extra: &[(u32, &str)], pt: POINT, shift: bool, themed: bool, undoable: bool) -> Result<MenuChoice> {
     unsafe {
@@ -804,8 +884,7 @@ unsafe fn show_inline(hwnd: HWND, paths: &[PathBuf], extra: &[(u32, &str)], pt: 
             }
         }
         if themed { popup.apply_shell_theme(); }
-        let msg = if super::menu::themed_shell_active() { cm.cast::<IContextMenu3>().ok().map(MenuMessages::Themed) } else { None };
-        let _guard = MenuMessagesGuard::set(msg.or_else(|| cm.cast::<IContextMenu2>().ok().map(MenuMessages::Native)));
+        let _guard = MenuMessagesGuard::for_shell(&cm);
         let _ = SetForegroundWindow(hwnd);
         let id = TrackPopupMenuEx(menu, TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0, pt.x, pt.y, hwnd, None).0;
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
@@ -814,15 +893,8 @@ unsafe fn show_inline(hwnd: HWND, paths: &[PathBuf], extra: &[(u32, &str)], pt: 
             return Ok(if id == 0 { MenuChoice::Dismissed } else { MenuChoice::Custom(id as u32) });
         }
         if id > 0 {
-            let verb = if undoable { command_verb(&cm, id) } else { None };
-            if undoable {
-                match verb.as_deref() {
-                    Some("delete") => return Ok(MenuChoice::Delete),
-                    Some("rename") => return Ok(MenuChoice::Rename),
-                    Some("paste") => return Ok(MenuChoice::Paste),
-                    _ => {}
-                }
-            }
+            let verb = command_verb(&cm, id);
+            if let Some(choice) = host_choice(verb.as_deref(), paths, super::desk(), undoable) { return Ok(choice); }
             invoke_shell_verb(&cm, hwnd, id, pt, CMIC_MASK_ASYNCOK)?;
             let mutates = undoable && !verb.as_deref().is_some_and(shell_verb_is_read_only);
             return Ok(MenuChoice::Shell { mutates });
@@ -866,6 +938,16 @@ fn wait_menu_event(done_ev: windows_sys::Win32::Foundation::HANDLE, ready: &std:
 }
 
 pub fn show(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)], at: Option<windows_sys::Win32::Foundation::POINT>, undoable: bool) -> Result<MenuChoice> {
+    show_context(h, paths, extra, at, undoable, false)
+}
+
+/// Ask Directory\Background handlers about the open folder, not a selection
+/// in its parent. Keep the extension objects on the same STA through invocation.
+pub fn show_background(h: *mut c_void, dir: &PathBuf, extra: &[(u32, &str)], at: windows_sys::Win32::Foundation::POINT) -> Result<MenuChoice> {
+    show_context(h, std::slice::from_ref(dir), extra, Some(at), true, true)
+}
+
+fn show_context(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)], at: Option<windows_sys::Win32::Foundation::POINT>, undoable: bool, background: bool) -> Result<MenuChoice> {
     use std::sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}, mpsc};
     use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
     if SHELL_MENU_BUSY.swap(true, Relaxed) { return Ok(MenuChoice::Dismissed); }
@@ -874,6 +956,7 @@ pub fn show(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)], at: Option
     let _busy = BusyGuard;
 
     unsafe {
+        if paths.is_empty() { return Err(E_INVALIDARG.into()); }
         let hwnd = HWND(h);
         let pt = match at {
             Some(at) => POINT { x: at.x, y: at.y },
@@ -896,6 +979,7 @@ pub fn show(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)], at: Option
         }
 
         let done_ev = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+        if done_ev.is_null() && background { return Err(E_FAIL.into()); }
         if done_ev.is_null() { return show_inline(hwnd, paths, extra, pt, shift, themed, undoable); }
         let ev = Arc::new(EventHandle(done_ev as usize));
         let ev_w = Arc::clone(&ev);
@@ -939,7 +1023,8 @@ pub fn show(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)], at: Option
             };
 
             let built = (|| -> Result<(IContextMenu, super::menu::Popup, HMENU)> {
-                let cm: IContextMenu = selection_ui(host, &paths_owned, desktop)?;
+                let cm: IContextMenu = if background { background_context(host, &paths_owned[0])? }
+                    else { selection_ui(host, &paths_owned, desktop)? };
                 let menu = CreatePopupMenu()?;
                 let popup = super::menu::Popup::new(menu.0);
                 cm.QueryContextMenu(menu, 0, 1, 0x7FFF, if shift { CMF_NORMAL | CMF_EXTENDEDVERBS } else { CMF_NORMAL }).ok()?;
@@ -954,18 +1039,12 @@ pub fn show(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)], at: Option
 
             strip_system_zip(menu);
             if extra_owned.iter().any(|&(id, _)| id == super::MENU_PIN) { hide_shell_pins(&cm, menu); }
-            if !extra_owned.is_empty() {
-                let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
-                for (id, text) in extra_owned.iter().rev() {
-                    let t: Vec<u16> = text.encode_utf16().chain([0]).collect();
-                    let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, *id as usize, PCWSTR(t.as_ptr()));
-                }
-            }
+            insert_extras(menu, &extra_owned, !desktop);
             if themed { popup.apply_shell_theme(); }
-            let msg = if super::menu::themed_shell_active() { cm.cast::<IContextMenu3>().ok().map(MenuMessages::Themed) } else { None };
-            let _guard = MenuMessagesGuard::set(msg.or_else(|| cm.cast::<IContextMenu2>().ok().map(MenuMessages::Native)));
+            let _guard = MenuMessagesGuard::for_shell(&cm);
 
             ready_w.store(true, Relaxed);
+            if cancel_w.load(Relaxed) { return; }
             let _ = SetForegroundWindow(host);
             let id = TrackPopupMenuEx(menu, TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0, pt.x, pt.y, host, None).0;
             let _ = PostMessageW(Some(host), WM_NULL, WPARAM(0), LPARAM(0));
@@ -978,44 +1057,115 @@ pub fn show(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)], at: Option
                 signal(Ok(if id == 0 { MenuChoice::Dismissed } else { MenuChoice::Custom(id as u32) }));
                 return;
             }
-            // the bin's own "properties" verb answers "not available" when invoked from here; ShellExecuteEx opens it (#1106)
-            if paths_owned.len() == 1 && super::is_bin(&paths_owned[0]) && command_verb(&cm, id).as_deref() == Some("properties") {
-                signal(Ok(MenuChoice::Custom(super::MENU_PROPERTIES)));
-                return;
-            }
-            let verb = if undoable { command_verb(&cm, id) } else { None };
-            if undoable {
-                let intercepted = match verb.as_deref() {
-                    Some("delete") => Some(MenuChoice::Delete),
-                    Some("rename") => Some(MenuChoice::Rename),
-                    Some("paste") => Some(MenuChoice::Paste),
-                    _ => None,
-                };
-                if let Some(choice) = intercepted {
-                    if !desktop && GetForegroundWindow() == host {
-                        let _ = SetForegroundWindow(HWND(main_raw as *mut c_void));
-                    }
-                    signal(Ok(choice));
-                    return;
+            let verb = command_verb(&cm, id);
+            let selection = if desktop || background { None } else { selection_choice(verb.as_deref(), &paths_owned, undoable) };
+            if let Some(choice) = selection.or_else(|| host_choice(verb.as_deref(), &paths_owned, desktop, undoable)) {
+                if !desktop && GetForegroundWindow() == host {
+                    let _ = SetForegroundWindow(HWND(main_raw as *mut c_void));
                 }
+                signal(Ok(choice));
+                return;
             }
             let mutates = undoable && !verb.as_deref().is_some_and(shell_verb_is_read_only);
             // Release the main UI thread immediately while InvokeCommand runs off-thread.
             signal(Ok(MenuChoice::Shell { mutates }));
             let _ = invoke_shell_verb(&cm, HWND(main_raw as *mut c_void), id, pt, CMIC_MASK_NOASYNC);
-            // Preserve any clipboard data (e.g. Copy / Cut / Copy as path) before OleUninitialize.
+            // Preserve any clipboard data (e.g. Copy as path) before OleUninitialize.
             let _ = OleFlushClipboard();
             let _ = PostMessageW(Some(HWND(main_raw as *mut c_void)), super::WM_APP, WPARAM(0), LPARAM(0));
             drop(popup);
         });
 
         if spawned.is_err() {
+            if background { return Err(E_FAIL.into()); }
             return show_inline(hwnd, paths, extra, pt, shift, themed, undoable);
         }
         let finished = wait_menu_event(ev.raw(), &ready, &cancelled, QUERY_TIMEOUT_MS);
         if !finished { return Err(E_ABORT.into()); }
         rx.recv().unwrap_or(Ok(MenuChoice::Dismissed))
     }
+}
+
+#[test]
+fn shell_separators_preserve_roots_and_namespace_names() {
+    for (input, expected) in [
+        ("D:/", r"D:\"),
+        (r"//server/share/a\b", r"\\server\share\a\b"),
+        (r"\\?\C:\dir\file", r"\\?\C:\dir\file"),
+        ("shell:AppsFolder", "shell:AppsFolder"),
+    ] {
+        assert_eq!(wide(Path::new(input)), expected.encode_utf16().chain([0]).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn file_transfer_accepts_one_or_many_rows_in_slash_paths() {
+    use std::fs;
+    init();
+    let root = std::env::temp_dir().join(format!("rx-transfer-{} 共享", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let names = ["image.jpg", "small.png", "large.png", "图标.ico"];
+    let paths = names.map(|name| root.join(name));
+    for path in &paths { fs::write(path, b"transfer fixture").unwrap(); }
+    let slash = root.to_string_lossy().replace('\\', "/");
+    let real = |v: &[PathBuf]| v.iter().map(|p| fs::canonicalize(p).unwrap()).collect::<Vec<_>>();
+    for dir in [PathBuf::from(format!("{slash}/")), PathBuf::from(&slash), root.clone()] {
+        let rows = names.map(|name| dir.join(name));
+        for input in [&rows[..1], &rows[..]] {
+            let h = std::ptr::null_mut();
+            let expected = real(&paths[..input.len()]);
+            let _: IContextMenu = ui(HWND(h), input).unwrap();
+            let drag = data_object_for(h, input).unwrap();
+            assert_eq!(real(&hdrop_paths(&drag).unwrap()), expected);
+            // Exercise the exact clipboard payload without changing the user's clipboard.
+            for (verb, id, effect) in [("copy", super::MENU_COPY, DROPEFFECT_COPY), ("cut", super::MENU_CUT, DROPEFFECT_MOVE)] {
+                let Some(MenuChoice::Custom(cmd)) = selection_choice(Some(verb), input, true) else { panic!("{verb}") };
+                assert_eq!(cmd, id);
+                assert!(selection_choice(Some(verb), input, false).is_none());
+                let cut = cmd == super::MENU_CUT;
+                let data = clipboard_data(h, input, cut).unwrap();
+                assert_eq!(preferred_drop_effect(&data), Some(effect.0));
+                assert_eq!(real(&hdrop_paths(&data).unwrap()), expected);
+            }
+        }
+    }
+    for path in &paths { fs::remove_file(path).unwrap(); }
+    fs::remove_dir(&root).unwrap();
+}
+
+#[test]
+#[ignore = "Exercises the local Windows Shell drop target using temporary files"]
+fn shell_drop_target_transfers_slash_paths() {
+    use std::fs;
+    init();
+    let root = std::env::temp_dir().join(format!("rx-drop-{} 测试", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let source = root.join("from");
+    fs::create_dir(&source).unwrap();
+    let slash = |p: &Path| PathBuf::from(p.to_string_lossy().replace('\\', "/"));
+    for count in [1, 4] {
+        for kind in ["copy", "cut", "drag"] {
+            let dest = root.join(format!("{kind}-{count}"));
+            fs::create_dir(&dest).unwrap();
+            let files: Vec<_> = (0..count).map(|i| source.join(format!("{kind}-{count}-{i} 文件.txt"))).collect();
+            for (i, p) in files.iter().enumerate() { fs::write(p, [i as u8]).unwrap(); }
+            let paths: Vec<_> = files.iter().map(|p| slash(p)).collect();
+            let h = std::ptr::null_mut();
+            let data = if kind == "drag" { data_object_for(h, &paths) } else { clipboard_data(h, &paths, kind == "cut") }.unwrap();
+            let target = item(&slash(&dest)).unwrap();
+            drop_onto_folder(HWND(h), &data, &target).unwrap();
+            for (i, p) in files.iter().enumerate() {
+                let out = dest.join(p.file_name().unwrap());
+                assert_eq!(fs::read(&out).unwrap(), [i as u8]);
+                assert_eq!(p.exists(), kind == "copy", "{kind} source");
+                if p.exists() { fs::remove_file(p).unwrap(); }
+                fs::remove_file(out).unwrap();
+            }
+            fs::remove_dir(dest).unwrap();
+        }
+    }
+    fs::remove_dir(source).unwrap();
+    fs::remove_dir(root).unwrap();
 }
 
 #[test]
@@ -1044,6 +1194,47 @@ fn mixed_desktop_selection_keeps_same_named_files_distinct() {
         assert_eq!(got, want);
         loaded.ok().unwrap();
         assert!(menu_items > 0);
+    }
+}
+
+/// A directory background is the view object of the folder, not the
+/// selection of that folder in its parent (different extension registrations).
+fn background_context(hwnd: HWND, dir: &PathBuf) -> Result<IContextMenu> {
+    unsafe {
+        let folder: IShellFolder = item(dir)?.BindToHandler(None, &BHID_SFObject)?;
+        folder.CreateViewObject(hwnd)
+    }
+}
+
+#[test]
+#[ignore = "Requires the interactive Windows shell and a local test folder set in RX_MENU_FIXTURE"]
+fn installed_context_menus() {
+    init();
+    let dir = PathBuf::from(std::env::var_os("RX_MENU_FIXTURE").unwrap());
+    for target in [Some(dir.join("file.txt")), Some(dir.join("testfolder")), None] {
+        let cm: IContextMenu = match &target {
+            Some(path) => selection_ui(HWND::default(), std::slice::from_ref(path), false).unwrap(),
+            None => background_context(HWND::default(), &dir).unwrap(),
+        };
+        unsafe {
+            let menu = CreatePopupMenu().unwrap();
+            let _popup = super::menu::Popup::new(menu.0);
+            cm.QueryContextMenu(menu, 0, 1, 0x7fff, CMF_NORMAL).ok().unwrap();
+            assert!(GetMenuItemCount(Some(menu)) > 0);
+            let _guard = MenuMessagesGuard::for_shell(&cm);
+            let _ = menu_msg(super::WM_INITMENUPOPUP, menu.0 as _, 0);
+            let count = GetMenuItemCount(Some(menu));
+            assert!(count > 0);
+            println!("{} menu rows for {:?}", count, target.as_ref().and_then(|p| p.file_name()));
+            for i in 0..count {
+                let mut mi = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_ID | MIIM_SUBMENU, ..Default::default() };
+                let _ = GetMenuItemInfoW(menu, i as _, true, &mut mi);
+                let mut buf = [0; 250];
+                let n = GetMenuStringW(menu, i as _, Some(&mut buf), MF_BYPOSITION);
+                let verb = if mi.wID > 0 && mi.wID <= 0x7fff { command_verb(&cm, mi.wID as i32) } else { None };
+                println!("{} {} [{}] {}", mi.wID, if mi.hSubMenu.is_invalid() { " " } else { ">" }, verb.unwrap_or_default(), String::from_utf16_lossy(&buf[..n.max(0) as usize]));
+            }
+        }
     }
 }
 
@@ -1126,7 +1317,7 @@ mod menu_hang_tests {
 pub fn drag(h: *mut c_void, list: *mut c_void, paths: &[PathBuf], drag_bmp: Option<(*mut c_void, i32, i32)>) -> Result<()> {
     unsafe {
         let hwnd = HWND(h);
-        let data: IDataObject = ui(hwnd, paths)?;
+        let data = data_object_for(h, paths)?;
         if let Ok(helper) = CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) {
             if let Some((hbmp, bw, bh)) = drag_bmp.filter(|(b, w, h)| !b.is_null() && *w > 0 && *h > 0) {
                 let shdi = SHDRAGIMAGE { sizeDragImage: SIZE { cx: bw, cy: bh }, ptOffset: POINT { x: bw / 2, y: bh / 2 }, hbmpDragImage: windows::Win32::Graphics::Gdi::HBITMAP(hbmp), crColorKey: COLORREF(0x00FF_00FF) };
@@ -1198,7 +1389,7 @@ pub fn open_with_files(h: HWND, target: &Path, paths: &[PathBuf]) {
 }
 
 #[implement(IDropTarget)]
-struct DropT { main: isize, own: isize, dragged: std::cell::RefCell<Vec<PathBuf>>, pin: std::cell::Cell<bool>, pin_ok: std::cell::Cell<bool>, lit: std::cell::Cell<isize>, helper: Option<IDropTargetHelper>, virtual_files: std::cell::Cell<bool> }
+struct DropT { main: isize, own: isize, dragged: std::cell::RefCell<Vec<PathBuf>>, pin: std::cell::Cell<bool>, group: std::cell::Cell<Option<usize>>, pin_ok: std::cell::Cell<bool>, lit: std::cell::Cell<isize>, helper: Option<IDropTargetHelper>, virtual_files: std::cell::Cell<bool> }
 
 fn transfer(keys: MODIFIERKEYS_FLAGS, allowed: DROPEFFECT, paths: &[PathBuf], to: &std::path::Path) -> DROPEFFECT {
     DROPEFFECT(super::drop_effect::choose(keys.0, allowed.0, paths, to))
@@ -1218,6 +1409,10 @@ impl DropT {
         let nav = super::ui::nav_window();
         if self.own == nav {
             unsafe { ScreenToClient(nav as _, &mut p) };
+            // Custom cards accept shortcuts only, even over a link to another folder.
+            let group = self.pin_ok.get().then(|| super::ui::nav_group_at(p.y)).flatten();
+            self.group.set(group);
+            super::ui::nav_group_hot(group);
             // a folder dropped on an empty part of the pane is pinned to Quick access, like Explorer
             if let Some(h) = super::ui::nav_at(p.y).filter(|(_, path)| path.as_os_str() != super::ui::MAPDRIVE) {
                 self.pin.set(false);
@@ -1225,10 +1420,10 @@ impl DropT {
                 super::ui::nav_hot(h.0 as i32);
                 return (!super::this_pc(&h.1)).then_some(DropAt::Folder(h.1));
             }
-            let pin = self.pin_ok.get() && super::ui::nav_pin_zone(p.y);
+            let pin = self.pin_ok.get() && (group.is_some() || super::ui::nav_pin_zone(p.y));
             self.pin.set(pin);
             super::ui::nav_hot(-1);
-            super::ui::nav_pin_hot(pin);
+            super::ui::nav_pin_hot(pin && group.is_none());
             return None;
         }
         self.pin.set(false);
@@ -1268,7 +1463,7 @@ impl DropT {
     }
 
     fn unlight(&self) {
-        if self.own == super::ui::nav_window() { super::ui::nav_hot(-1); super::ui::nav_pin_hot(false); } else { self.light(-1); }
+        if self.own == super::ui::nav_window() { super::ui::nav_hot(-1); super::ui::nav_pin_hot(false); super::ui::nav_group_hot(None); } else { self.light(-1); }
     }
 
     unsafe fn offer(&self, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) {
@@ -1341,8 +1536,15 @@ impl IDropTarget_Impl for DropT_Impl {
             // dropped on the pane's empty part: pin the folders to Quick access, nothing is moved or copied
             let paths = hdrop_paths(o.ok()?)?;
             let hwnd = self.main as *mut c_void;
-            for p in paths.iter().filter(|p| p.is_dir()) {
-                super::menus::edit_pin(hwnd, p, super::pins::Action::Pin);
+            if let Some(i) = self.group.take() {
+                if !paths.iter().all(|p| p.is_dir()) || !super::ui::nav_group_drop(hwnd, i, paths) {
+                    self.notify_drop(&o, pt, DROPEFFECT_NONE);
+                    return Ok(());
+                }
+            } else {
+                for p in paths.iter().filter(|p| p.is_dir()) {
+                    super::menus::edit_pin(hwnd, p, super::pins::Action::Pin);
+                }
             }
             unsafe { *e = DROPEFFECT_LINK };
             self.notify_drop(&o, pt, DROPEFFECT_LINK);
@@ -1450,7 +1652,6 @@ impl IDropTarget_Impl for DropT_Impl {
 pub fn create_shortcut(src: &Path, dest: &Path) -> std::result::Result<PathBuf, String> {
     let name = src.file_name().ok_or_else(|| "no file name".to_string())?.to_string_lossy();
     let lnk = super::jobs::free_name(dest, &format!("{name} - Shortcut.lnk"), false);
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
     let src_w = wide(src);
     let dir_w = src.parent().map(wide);
     let lnk_w = wide(&lnk);
@@ -1467,7 +1668,7 @@ pub fn create_shortcut(src: &Path, dest: &Path) -> std::result::Result<PathBuf, 
 
 pub fn register_drop(list: *mut c_void, main: isize) -> Result<()> {
     let helper = unsafe { CoCreateInstance::<_, IDropTargetHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok() };
-    let t: IDropTarget = DropT { main, own: list as isize, dragged: Default::default(), pin: Default::default(), pin_ok: Default::default(), lit: std::cell::Cell::new(-1), helper, virtual_files: Default::default() }.into();
+    let t: IDropTarget = DropT { main, own: list as isize, dragged: Default::default(), pin: Default::default(), group: Default::default(), pin_ok: Default::default(), lit: std::cell::Cell::new(-1), helper, virtual_files: Default::default() }.into();
     unsafe { RegisterDragDrop(HWND(list), &t) }
 }
 

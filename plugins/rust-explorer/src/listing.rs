@@ -506,10 +506,10 @@ pub(super) fn sync_group_state() {
 pub(super) unsafe fn fill_icon_groups(list: HWND, keep: bool) {
     let (specs, present, collapsed) = ST.with_borrow(|st| {
         let mut present = [false; 8];
-        let specs: Vec<(String, i32)> = st.rows.iter().filter(|r| !r.hdr).map(|r| {
+        let specs: Vec<i32> = st.rows.iter().filter(|r| !r.hdr).map(|r| {
             let b = r.grp.clamp(0, 7) as usize;
             present[b] = true;
-            (shown_name(&r.name, false), b as i32 + 1)
+            b as i32 + 1
         }).collect();
         (specs, present, st.collapsed)
     });
@@ -533,12 +533,11 @@ pub(super) unsafe fn fill_icon_groups(list: HWND, keep: bool) {
             g.state = LVGS_COLLAPSIBLE; // laid out unfolded first, so fit_group_metrics can measure the heading band
             put(list, LVM_INSERTGROUP, usize::MAX, &g as *const _ as isize);
         }
-        for (i, (label, gid)) in specs.iter().enumerate() {
-            let mut text = w(label);
+        for (i, gid) in specs.iter().enumerate() {
             let mut it: LVITEMW = std::mem::zeroed();
             it.mask = LVIF_TEXT | LVIF_GROUPID | LVIF_IMAGE;
             it.iItem = i as i32;
-            it.pszText = text.as_mut_ptr();
+            it.pszText = usize::MAX as *mut u16; // LPSTR_TEXTCALLBACKW: same measured labels as the plain grid
             it.iGroupId = *gid;
             it.iImage = -1; // I_IMAGECALLBACK
             put(list, LVM_INSERTITEMW, 0, &it as *const _ as isize);

@@ -19,6 +19,7 @@ use std::{
 mod common;
 use common::*;
 use winrust_common::content::{self, LIST};
+use winrust_common::pinyin_match;
 use winrust_common::search::{Exclude, REQUEST_MAX, ask_excluding, excludes, is_launchable_ext, parse_excludes, path_tier, strip_app_ext};
 use windows_sys::Win32::{
     Foundation::*,
@@ -487,48 +488,89 @@ fn term_matches(name: &str, t: &str) -> bool {
 /// Ranked paths (exact name, then name starts with first term, then the rest; shorter names first) and total hit count.
 /// Paths under `rules` (the user's search-exclude.txt) are not hits at all, so they cannot fill the 100 rows.
 fn query(idx: &Index, drive: char, terms: &[String], rules: &[Exclude]) -> (Vec<String>, usize) {
-    query_page(idx, drive, terms, rules, 0)
+    query_page(idx, drive, terms, rules, 0, false)
 }
+
+type Candidate = (u8, u8, u8, usize, u32);
+type RankedPath = (u8, u8, u8, u8, usize, String);
 
 /// Rank one fixed-size candidate block at a time. The record number breaks ties, so a stable index
 /// gives disjoint pages even when the parallel scan returns the same candidates in a different order.
-fn query_page(idx: &Index, drive: char, terms: &[String], rules: &[Exclude], offset: usize) -> (Vec<String>, usize) {
-    // Launchable entries are candidates first so a name-length cut cannot drop them behind data files or folders.
-    let mut hits: Vec<(u8, u8, usize, u32)> = idx.par_filter_map(|rec, n| {
-        if !terms.iter().all(|t| term_matches(n, t)) || (!rules.is_empty() && excluded(idx, drive, rec, rules)) {
-            return None;
+fn query_page(idx: &Index, drive: char, terms: &[String], rules: &[Exclude], offset: usize, pinyin: bool) -> (Vec<String>, usize) {
+    // Use the same match priority before the candidate cut and in the final page order.
+    let mut hits: Vec<Candidate> = idx.par_filter_map(|rec, n| {
+        let mut phonetic = false;
+        for t in terms {
+            if term_matches(n, t) { continue; }
+            if !pinyin || !pinyin_match::matches(n, t) { return None; }
+            phonetic = true;
         }
+        if !rules.is_empty() && excluded(idx, drive, rec, rules) { return None; }
         let n = n.to_lowercase(); // only for the few hits
         let stem = strip_app_ext(&n);
         let rank = if stem == terms[0] || n == terms[0] { 0 } else if n.starts_with(&terms[0]) { 1 } else { 2 };
-        Some((!is_launchable_ext(&n) as u8, rank, stem.len(), rec))
+        // A literal prefix still wins, but thousands of incidental "zs" substrings must not bury 诸神.
+        // Keep the extra key constant for old clients so their launchable-first order is unchanged.
+        let priority = if !phonetic { if pinyin && rank == 2 { 2 } else { 0 } }
+            else if rank < 2 || pinyin_match::starts_with(&n, &terms[0]) { 1 }
+            else { 3 };
+        Some((priority, !is_launchable_ext(&n) as u8, rank, stem.len(), rec))
     });
     let total = hits.len();
     if offset >= total { return (Vec::new(), total); }
-    // Preserve the original first 1,000 candidates and their ordering. Deep pages need only
-    // one more partition, never the full paths of all earlier matches.
+    // A common prefix ("zs" for zstd files) can fill thousands of literal
+    // results. Share each page between literal and phonetic matches until one
+    // runs out. Use cumulative quotas so partial pages never duplicate a hit.
+    let end = total.min(offset + SHOW);
+    let paths = if pinyin {
+        let mut split = 0;
+        for i in 0..hits.len() {
+            if matches!(hits[i].0, 0 | 2) { // literal prefix or substring
+                hits.swap(i, split);
+                split += 1;
+            }
+        }
+        let (literal, phonetic) = hits.split_at_mut(split);
+        let quota = |n: usize| (n / 2).max(n.saturating_sub(total - split)).min(split);
+        let (lo, hi) = (quota(offset), quota(end));
+        let mut page = ranked_range(idx, drive, literal, lo, hi);
+        page.extend(ranked_range(idx, drive, phonetic, offset - lo, end - hi));
+        page.sort_unstable();
+        page
+    } else {
+        ranked_range(idx, drive, &mut hits, offset, end)
+    };
+    (paths.into_iter().map(|t| t.5).collect(), total)
+}
+
+/// Select only the thousand-candidate blocks intersecting this slice. The
+/// split between match types need not line up with a block boundary.
+fn ranked_range(idx: &Index, drive: char, hits: &mut [Candidate], lo: usize, hi: usize) -> Vec<RankedPath> {
     const CAND: usize = 10 * SHOW;
-    let start = offset / CAND * CAND;
-    if start != 0 { hits.select_nth_unstable(start); }
-    let block = &mut hits[start..];
-    if block.len() > CAND { block.select_nth_unstable(CAND - 1); }
-    // Ties: OS component stores (WinSxS, WindowsApps) last, then shorter paths first.
-    let mut paths: Vec<(u8, u8, u8, usize, String)> = block.iter().take(CAND).copied()
-        .map(|(_, rank, _, f)| {
-            let p = full_path(idx, drive, f);
-            let l = p.to_lowercase();
-            let tier = path_tier(&l);
-            let junk = JUNK.iter().any(|j| l.contains(j)) as u8;
-            (tier, rank, junk, p.len(), p)
-        })
-        .collect();
-    paths.sort_unstable();
-    (paths.into_iter().skip(offset - start).take(SHOW).map(|t| t.4).collect(), total)
+    let mut out = Vec::with_capacity(hi - lo);
+    if lo == hi { return out; }
+    for start in (lo / CAND * CAND..hi).step_by(CAND) {
+        if start != 0 { hits.select_nth_unstable(start); }
+        let block = &mut hits[start..];
+        if block.len() > CAND { block.select_nth_unstable(CAND - 1); }
+        let mut paths: Vec<RankedPath> = block.iter().take(CAND).copied()
+            .map(|(priority, _, rank, _, f)| {
+                let p = full_path(idx, drive, f);
+                let l = p.to_lowercase();
+                let tier = path_tier(&l);
+                let junk = JUNK.iter().any(|j| l.contains(j)) as u8;
+                (priority, tier, rank, junk, p.len(), p)
+            })
+            .collect();
+        paths.sort_unstable();
+        out.extend(paths.into_iter().take(hi - start).skip(lo.saturating_sub(start)));
+    }
+    out
 }
 
 const JUNK: [&str; 2] = ["\\winsxs\\", "\\windowsapps\\"];
 
-fn render(idx: &Index, drive: char, terms: &[String], rules: &[Exclude]) -> String {
+fn render(idx: &Index, drive: char, terms: &[String], rules: &[Exclude], pinyin: bool) -> String {
     // A colon cannot occur in a Windows file name. Keep the existing line protocol and exclusions.
     let (offset, terms) = match terms.first().and_then(|t| t.strip_prefix("page:")) {
         Some(n) => {
@@ -539,7 +581,7 @@ fn render(idx: &Index, drive: char, terms: &[String], rules: &[Exclude]) -> Stri
         None => (0, terms),
     };
     if terms.is_empty() { return String::new(); }
-    let (paths, total) = query_page(idx, drive, terms, rules, offset);
+    let (paths, total) = query_page(idx, drive, terms, rules, offset, pinyin);
     let mut out = paths.join("\n");
     if !out.is_empty() {
         out.push('\n');
@@ -628,6 +670,22 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
     answer(own as HANDLE, drive, &idx)
 }
 
+/// The first line selects the protocol. Only clients asking for pinyin get its acknowledgement,
+/// even for an empty result, so they can distinguish an older service and retry a plain query.
+fn pipe_reply(idx: &Mutex<Shared>, drive: char, req: &str) -> Option<String> {
+    let (q, rest) = req.split_once('\n').unwrap_or((req, ""));
+    let rules: Vec<Exclude> = parse_excludes(rest).into_iter().filter(|r| r.drive.is_none_or(|d| d == drive)).collect();
+    if let Some(list) = q.strip_prefix(LIST) {
+        return Some(list_files(&idx.lock().unwrap().idx, drive, list, &rules));
+    }
+    let pinyin = q.strip_prefix(pinyin_match::PREFIX);
+    let terms = split_terms(pinyin.unwrap_or(q));
+    if terms.is_empty() && pinyin.is_none() { return None; }
+    let mut out = render(&idx.lock().unwrap().idx, drive, &terms, &rules, pinyin.is_some());
+    if pinyin.is_some() { out.insert_str(0, pinyin_match::ACK); }
+    Some(out)
+}
+
 /// One pipe instance: a client at a time, for ever.
 fn answer(pipe: HANDLE, drive: char, idx: &Mutex<Shared>) -> ! {
     loop {
@@ -637,17 +695,8 @@ fn answer(pipe: HANDLE, drive: char, idx: &Mutex<Shared>) -> ! {
             let mut f = ManuallyDrop::new(unsafe { File::from_raw_handle(pipe as _) });
             let mut buf = [0u8; REQUEST_MAX];
             if let Ok(n) = f.read(&mut buf) {
-                // the typed text, then the client's exclusions, one per line (common/src/search.rs, request)
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let (q, rest) = req.split_once('\n').unwrap_or((&req, ""));
-                let list = q.strip_prefix(LIST);
-                let terms = if list.is_some() { vec![] } else { split_terms(q) };
-                let rules: Vec<Exclude> = parse_excludes(rest).into_iter().filter(|r| r.drive.is_none_or(|d| d == drive)).collect();
-                let out = match list {
-                    Some(l) => Some(list_files(&idx.lock().unwrap().idx, drive, l, &rules)),
-                    None => (!terms.is_empty()).then(|| render(&idx.lock().unwrap().idx, drive, &terms, &rules)),
-                };
-                if let Some(out) = out {
+                if let Some(out) = pipe_reply(idx, drive, &req) {
                     let _ = f.write_all(out.as_bytes());
                     let _ = f.sync_all(); // FlushFileBuffers: wait until the client has read the reply
                 }
@@ -848,7 +897,7 @@ fn main() {
         });
         eprintln!("{}", winrust_common::tf!("no server running; indexed {} entries on {d}: in {:?}", "no server running; indexed {} entries on {d}: in {:?}", tw: "搜尋服務未啟動，已為 {d}: 的 {} 個項目建立索引，耗時 {:?}", idx.len(), t.elapsed()));
         let rules: Vec<Exclude> = rules.iter().filter(|r| r.drive.is_none_or(|x| x == d)).cloned().collect();
-        print!("{}", render(&idx, d, &terms, &rules));
+        print!("{}", render(&idx, d, &terms, &rules, false));
     }
 }
 
@@ -1083,6 +1132,74 @@ mod tests {
     }
 
     #[test]
+    fn pinyin_is_opt_in_and_literal_hits_still_win() {
+        let mut idx = sample();
+        idx.insert(13, 6, "诸神.exe");
+        idx.insert(14, 6, "zs.txt");
+        idx.insert(15, 6, "重庆130级再平衡.xlsx");
+        let shared = Mutex::new(Shared { idx, jid: 0, usn: 0, dirty: false });
+        let reply = |req| pipe_reply(&shared, 'C', req).unwrap();
+        assert_eq!(reply("ZS"), "C:\\Users\\Docs\\zs.txt\n");
+        assert_eq!(reply("zhushen"), "");
+        assert_eq!(reply("\u{2}c:\\users\u{2}xlsx"), "\u{2}ok\nC:\\Users\\Docs\\重庆130级再平衡.xlsx");
+        assert_eq!(reply("\u{3}ZS"), "\u{3}ok\nC:\\Users\\Docs\\zs.txt\nC:\\Users\\Docs\\诸神.exe\n");
+        assert_eq!(reply("\u{3}zhushen"), "\u{3}ok\nC:\\Users\\Docs\\诸神.exe\n");
+        assert_eq!(reply("\u{3}chongqing 130 JZPH *.xlsx"), "\u{3}ok\nC:\\Users\\Docs\\重庆130级再平衡.xlsx\n");
+        for q in ["\u{3}chongqing *.txt", "\u{3}zs absent", "\u{3}page:0 zs", "\u{3}"] {
+            assert_eq!(reply(q), "\u{3}ok\n");
+        }
+    }
+
+    #[test]
+    fn pinyin_prefix_survives_the_candidate_cut_before_literal_substrings() {
+        let mut idx = sample();
+        idx.insert(13, 6, "诸神");
+        idx.insert(14, 6, "zs.txt");
+        for i in 0..1500 {
+            idx.insert(100 + i, 6, &format!("x{i:04}zs.exe"));
+        }
+        let shared = Mutex::new(Shared { idx, jid: 0, usn: 0, dirty: false });
+        let first = pipe_reply(&shared, 'C', "\u{3}zs").unwrap();
+        assert!(first.starts_with("\u{3}ok\nC:\\Users\\Docs\\zs.txt\nC:\\Users\\Docs\\诸神\n"));
+        assert!(first.ends_with("... 1402 more (page:2)\n"));
+        let plain = pipe_reply(&shared, 'C', "zs").unwrap();
+        assert!(plain.starts_with("C:\\Users\\Docs\\x0000zs.exe\n"));
+        assert!(plain.ends_with("... 1401 more (page:2)\n"));
+    }
+
+    #[test]
+    fn short_initials_survive_literal_prefixes_across_pages() {
+        let mut idx = sample();
+        for i in 0..1500 { idx.insert(100 + i, 6, &format!("zstd-{i:04}.dll")); }
+        for i in 0..117 { idx.insert(1600 + i, 6, &format!("诸神{i:03}.txt")); }
+        let mut seen = std::collections::HashSet::new();
+        for offset in (0..1617).step_by(SHOW) {
+            let (paths, total) = query_page(&idx, 'C', &["zs".into()], &[], offset, true);
+            assert_eq!(total, 1617);
+            if offset == 0 { assert_eq!(paths.iter().filter(|p| p.contains("诸神")).count(), SHOW / 2); }
+            for p in paths { assert!(seen.insert(p)); }
+        }
+        assert_eq!(seen.len(), 1617);
+    }
+
+    #[test]
+    fn pinyin_pages_count_only_visible_matches() {
+        let mut idx = sample();
+        idx.insert(40, 0, "Tmp");
+        for i in 0..202 {
+            idx.insert(100 + i, if i % 2 == 0 { 40 } else { 6 }, &format!("诸神-{i:03}.jpg"));
+        }
+        let shared = Mutex::new(Shared { idx, jid: 0, usn: 0, dirty: false });
+        let page = |n| pipe_reply(&shared, 'C', &format!("\u{3}page:{n} zs *.jpg\nC:\\Tmp")).unwrap();
+        let first = page(1);
+        assert!(first.starts_with("\u{3}ok\nC:\\Users\\Docs\\诸神-001.jpg\n"));
+        assert!(!first.contains(r"C:\Tmp"));
+        assert!(first.ends_with("... 1 more (page:2)\n"));
+        assert_eq!(page(2), "\u{3}ok\nC:\\Users\\Docs\\诸神-201.jpg\n");
+        assert_eq!(page(3), "\u{3}ok\n");
+    }
+
+    #[test]
     fn resolves_paths() {
         assert_eq!(full_path(&sample(), 'C', 7), "C:\\Users\\Docs\\Report Final.TXT");
     }
@@ -1117,7 +1234,7 @@ mod tests {
         for i in 0..3939 {
             idx.insert(100 + i, 6, &format!("photo-{i:04}.jpg"));
         }
-        let search = |q: &str| render(&idx, 'C', &split_terms(q), &[]);
+        let search = |q: &str| render(&idx, 'C', &split_terms(q), &[], false);
         let first = search("photo *.jpg");
         assert_eq!(first, search("page:1 photo *.jpg"));
         assert!(first.ends_with("... 3839 more (page:2)\n"));
@@ -1140,7 +1257,7 @@ mod tests {
         for i in 0..202 {
             idx.insert(100 + i, if i % 2 == 0 { 40 } else { 6 }, &format!("photo-{i}.jpg"));
         }
-        let search = |q: &str| render(&idx, 'C', &split_terms(q), &parse_excludes(r"C:\Tmp"));
+        let search = |q: &str| render(&idx, 'C', &split_terms(q), &parse_excludes(r"C:\Tmp"), false);
         for bad in ["page:0 photo", "page:-1 photo", "page:no photo", "page:2", "page:18446744073709551615 photo"] {
             assert!(search(bad).is_empty());
         }

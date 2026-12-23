@@ -72,6 +72,7 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
             watch_desktop(h as isize);
             SetTimer(h, 7, 2000, None); // live wallpaper on / off (desk::check_live)
         } else {
+            svn::start(h);
             SetTimer(h, 11, 1500, None); // refresh_if_changed
             THUMB_PX.store(ui::sc(saved_thumb_size()), Relaxed);
             viewmode::size_set(saved_thumb_size());
@@ -223,19 +224,18 @@ unsafe fn renamed(h: HWND, i: usize, old: &str, from: &Path, new: &str, dir: &Pa
     if let Err(payload) = wm::RENAMED.post(h as isize, (i, stored)) { show_renamed(payload); }
 }
 
-/// Shows the new name of row `i` after the rename box closed: the grouped icon list keeps its items' text outside
-/// the callback, the rest ask for the text themselves on the repaint caused by `LVM_REDRAWITEMS`.
+/// Refresh the label and the selected name after the rename box closes.
 pub(super) unsafe fn show_renamed((i, name): (usize, String)) {
     let (list, grouped) = ST.with_borrow(|st| (st.list, st.grouped_icons));
     if !ST.with_borrow(|st| st.rows.get(i).is_some_and(|r| r.name == name)) { return; }
     if grouped {
-        let mut text = w(&name);
         let mut it: LVITEMW = std::mem::zeroed();
         it.mask = LVIF_TEXT;
         it.iItem = i as i32;
-        it.pszText = text.as_mut_ptr();
+        it.pszText = usize::MAX as *mut u16; // restore LVN_GETDISPINFO after native label editing
         put(list, LVM_SETITEMTEXTW, i, &it as *const _ as isize);
     }
+    if !desk() { ui::status_dirty(GetAncestor(list, GA_ROOT)); }
     put(list, LVM_REDRAWITEMS, i, i as isize);
 }
 
@@ -269,23 +269,24 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                 }
             }
             LVN_ITEMCHANGED | LVN_ODSTATECHANGED => { ui::status_dirty(h); details::refresh(); if desk() { desk_alpha::request_render(list); } }
-            // typing a letter jumps to the next row that starts with it (#81): a virtual list asks us to search
+            // Type-ahead in the virtual list (#81, #130). A drive can match its letter or its displayed label.
             LVN_ODFINDITEMW if nm.hwndFrom == list => {
                 let f = &*(lp as *const NMLVFINDITEMW);
                 if f.lvfi.flags & (LVFI_STRING | LVFI_PARTIAL) == 0 || f.lvfi.psz.is_null() { return -1; }
-                let mut n = 0;
-                while *f.lvfi.psz.add(n) != 0 { n += 1; }
-                let q = String::from_utf16_lossy(std::slice::from_raw_parts(f.lvfi.psz, n)).to_lowercase();
-                return ST.with_borrow(|st| {
-                    let len = st.rows.len();
-                    let start = usize::try_from(f.iStart).unwrap_or(0);
+                let typed = wstr(f.lvfi.psz);
+                let start = usize::try_from(f.iStart).unwrap_or(0);
+                let hit = ST.with(|c| c.try_borrow().ok().and_then(|st| {
                     let drives = this_pc(&st.dir) && !ui::searching();
-                    (0..len).map(|k| (start + k) % len).find(|&i| {
+                    find_row(st.rows.len(), start, &typed, |i| {
                         let row = &st.rows[i];
-                        !row.hdr && (row.name.to_lowercase().starts_with(&q)
-                            || (drives && ui::drive_text(&row.name, 0).to_lowercase().starts_with(&q)))
-                    }).map_or(-1, |i| i as isize)
-                });
+                        if row.hdr { return None; }
+                        if drives && !row.name.get(..typed.len()).is_some_and(|s| s.eq_ignore_ascii_case(&typed)) {
+                            return Some(ui::drive_text(&row.name, 0));
+                        }
+                        Some(shown_name(&row.name, desk()))
+                    })
+                }));
+                return hit.map_or(-1, |i| i as LRESULT);
             }
             LVN_GETDISPINFOW => {
                 let it = &mut (*(lp as *mut NMLVDISPINFOW)).item;
@@ -343,19 +344,6 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                         None => sys,
                     };
                 }
-            }
-            LVN_ODFINDITEMW if nm.hwndFrom == list => {
-                // typing a name in the list selects the matching row (#130); -1 = no match, the selection stays
-                let f = &*(lp as *const NMLVFINDITEMW);
-                if f.lvfi.flags & LVFI_STRING == 0 || f.lvfi.psz.is_null() { return -1; }
-                let mut n = 0;
-                while *f.lvfi.psz.add(n) != 0 { n += 1; }
-                let typed = String::from_utf16_lossy(std::slice::from_raw_parts(f.lvfi.psz, n));
-                let start = usize::try_from(f.iStart).unwrap_or(0);
-                let hit = ST.with(|c| c.try_borrow().ok().and_then(|st| {
-                    find_row(st.rows.len(), start, &typed, |i| st.rows.get(i).filter(|r| !r.hdr).map(|r| shown_name(&r.name, desk())))
-                }));
-                return hit.map_or(-1, |i| i as LRESULT);
             }
             LVN_ITEMACTIVATE => {
                 let a = &*(lp as *const NMITEMACTIVATE);
@@ -501,6 +489,14 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
 unsafe fn list_menu(h: HWND, i: isize, at: POINT) {
     if showing_drives() {
         if let Some(drive) = drive_at(i) {
+            match sh::show(h, std::slice::from_ref(&drive), &[(MENU_OPEN_TAB, open_tab_label())], Some(at), false) {
+                Ok(sh::MenuChoice::Custom(MENU_OPEN)) => return load(h, drive),
+                Ok(sh::MenuChoice::Custom(MENU_OPEN_TAB)) => return tab_open(drive),
+                Ok(sh::MenuChoice::Custom(MENU_PROPERTIES)) => return properties(&drive),
+                Ok(sh::MenuChoice::Shell { .. }) => { ui::nav_refresh(); reload(h); return; }
+                Ok(_) => return,
+                Err(_) => {}
+            }
             let menu = CreatePopupMenu();
             menu::item(menu, 1, "\u{E838}", t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기"), false);
             menu::item(menu, 3, "\u{E8A7}", open_tab_label(), false);
@@ -509,6 +505,7 @@ unsafe fn list_menu(h: HWND, i: isize, at: POINT) {
         } else { bg_menu(h, Some(at)); }
         return;
     }
+    if i < 0 { bg_menu(h, Some(at)); return; }
     let (_, dir, paths) = selected();
     if !paths.is_empty() { item_menu(h, &dir, &paths, Some(at)); }
     else { bg_menu(h, Some(at)); }
@@ -529,7 +526,13 @@ pub(super) fn allow_close_tab_globally(on_list: bool, mods: u32) -> bool {
     on_list || mods & (winrust_common::shortcuts::MOD_CONTROL | winrust_common::shortcuts::MOD_ALT | winrust_common::shortcuts::MOD_WIN) != 0
 }
 
-pub(super) fn allow_fullscreen_key(in_text_input: bool, mods: u32, vk: u32) -> bool {
+/// Commands shared by the folder window, the sidebar and the list, including system keys.
+pub(super) fn browser_key(table: &winrust_common::shortcuts::Table, mods: u32, vk: u32) -> Option<winrust_common::shortcuts::Action> {
+    use winrust_common::shortcuts::Action::{ExplorerFullscreen, ExplorerTerminal, ExplorerAdminTerminal};
+    [ExplorerFullscreen, ExplorerTerminal, ExplorerAdminTerminal].into_iter().find(|&a| table[a as usize].matches(mods, vk))
+}
+
+pub(super) fn allow_browser_key(in_text_input: bool, mods: u32, vk: u32) -> bool {
     !in_text_input
         || mods & (winrust_common::shortcuts::MOD_CONTROL | winrust_common::shortcuts::MOD_ALT | winrust_common::shortcuts::MOD_WIN) != 0
         || matches!(vk, 0x70..=0x87)
@@ -791,13 +794,31 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_key_allows_function_keys_and_modifiers_in_text_input() {
+    fn terminal_keys_use_exact_modifiers_and_respect_overrides() {
+        use winrust_common::shortcuts::{defaults, Action::*, Shortcut, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, NONE};
+        let mut keys = defaults();
+        let f10 = 0x79;
+        assert_eq!(super::browser_key(&keys, 0, f10), Some(ExplorerTerminal));
+        assert_eq!(super::browser_key(&keys, MOD_CONTROL, f10), Some(ExplorerAdminTerminal));
+        for mods in [MOD_SHIFT, MOD_CONTROL | MOD_SHIFT, MOD_ALT, MOD_WIN] {
+            assert_eq!(super::browser_key(&keys, mods, f10), None);
+        }
+        keys[ExplorerAdminTerminal as usize] = NONE;
+        keys[ExplorerTerminal as usize] = Shortcut::new(MOD_ALT, b'T' as u32);
+        assert_eq!(super::browser_key(&keys, 0, f10), None);
+        assert_eq!(super::browser_key(&keys, MOD_CONTROL, f10), None);
+        assert_eq!(super::browser_key(&keys, MOD_ALT, b'T' as u32), Some(ExplorerTerminal));
+        assert_eq!(super::browser_key(&keys, 0, 0x7A), Some(ExplorerFullscreen));
+    }
+
+    #[test]
+    fn browser_key_allows_function_keys_and_modifiers_in_text_input() {
         use winrust_common::shortcuts::{MOD_ALT, MOD_CONTROL};
-        assert!(super::allow_fullscreen_key(true, 0, 0x7A)); // F11 works in edit boxes
-        assert!(super::allow_fullscreen_key(true, MOD_CONTROL, b'F' as u32));
-        assert!(super::allow_fullscreen_key(true, MOD_ALT, b'F' as u32));
-        assert!(!super::allow_fullscreen_key(true, 0, b'F' as u32)); // bare letter blocked while typing
-        assert!(super::allow_fullscreen_key(false, 0, b'F' as u32));
+        assert!(super::allow_browser_key(true, 0, 0x7A)); // F11 works in edit boxes
+        assert!(super::allow_browser_key(true, MOD_CONTROL, b'F' as u32));
+        assert!(super::allow_browser_key(true, MOD_ALT, b'F' as u32));
+        assert!(!super::allow_browser_key(true, 0, b'F' as u32)); // bare letter blocked while typing
+        assert!(super::allow_browser_key(false, 0, b'F' as u32));
     }
 
     #[test]

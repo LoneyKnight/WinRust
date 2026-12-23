@@ -40,6 +40,8 @@ pub mod radios;
 pub mod reg;
 pub mod content;
 pub mod extract;
+#[cfg(feature = "pinyin-search")]
+pub mod pinyin_match;
 pub mod search;
 pub mod settings;
 pub mod shortcuts;

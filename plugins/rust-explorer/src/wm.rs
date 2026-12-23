@@ -39,6 +39,7 @@ pub(crate) const WM_TAB_DRAG: u32 = WM_APP + 43; // a tab dragged from another e
 pub(crate) const WM_TAB_DRAG_LEAVE: u32 = WM_APP + 44; // that drag left this window
 pub(crate) const WM_TAB_MOVE: u32 = WM_APP + 45; // wp = Box<(slot, folder)>: the tab dropped here becomes a tab of this window
 pub(crate) const WM_LOOK: u32 = WM_APP + 46; // pictures are missing on screen: tell thumbq.rs which rows those are (wp: one of them)
+pub(crate) const WM_SVN: u32 = WM_APP + 48; // status overlays are ready to paint
 pub(crate) const WM_PREVIEW: u32 = WM_APP + 47; // details preview worker -> pane: picture or icon waiting in PREVIEW_DONE
 
 /// Typed handle for a `WM_APP` message whose `WPARAM` carries an owned `Box<T>`.
@@ -156,6 +157,7 @@ mod tests {
             ("WM_TAB_MOVE", WM_TAB_MOVE),
             ("WM_LOOK", WM_LOOK),
             ("WM_PREVIEW", WM_PREVIEW),
+            ("WM_SVN", WM_SVN),
         ];
         let mut seen = HashSet::new();
         for &(name, id) in ids {
